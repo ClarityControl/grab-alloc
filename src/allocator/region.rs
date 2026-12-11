@@ -42,15 +42,6 @@ impl Region2Mb {
                 order_new |= node_order;
             }
 
-            for node_idx in 0..8 {
-                let state = self.state[node_idx].load(Acquire);
-                let node_order = self.greatest_free_order(state);
-                if node_order > order_new {
-                    order_new = node_order;
-                    break;
-                }
-            }
-
             (None, order_new)
         }
     }
@@ -68,7 +59,7 @@ impl Region2Mb {
                 id.set_order(order);
                 return (Some(id), Order::from(0));
             } else {
-                return (None, self.greatest_free_order(res));
+                return (None, self.node_order(res));
             }
         }
 
@@ -84,7 +75,7 @@ impl Region2Mb {
         }
 
         let idx = res.trailing_zeros() as usize;
-        if idx == 64 { return (None, self.greatest_free_order(state_copy)); }
+        if idx == 64 { return (None, self.node_order(state_copy)); }
 
         let mask = ((1u64 << (1u64 << order.as_num())) - 1) << idx;
         self.state[node_idx].fetch_and(!mask, Relaxed);
@@ -129,13 +120,13 @@ impl Region2Mb {
         let mask = ((1u64 << (1u64 << order.as_num())) - 1) << start;
 
         let state = self.state[node_idx].fetch_or(mask, AcqRel);
-        let new_order = self.greatest_free_order(state | mask);
+        let new_order = self.node_order(state | mask);
         // summary.fetch_or(new_order << shift, Release);
         new_order
     }
 
     #[inline(always)]
-    pub fn greatest_free_order(&self, mut state: u64) -> Order {
+    fn node_order(&self, mut state: u64) -> Order {
         if state == 0 { return Order::from(0); }
         let mut shift = 1u64;
 
@@ -147,6 +138,18 @@ impl Region2Mb {
         }
 
         Order::from(0x7F)
+    }
+
+    #[inline(always)]
+    pub fn greatest_free_order(&self) -> Order {
+        let mut new_order = Order::from(0);
+        for node_idx in 0..8 {
+            let state = self.state[node_idx].load(Acquire);
+            let node_order = self.node_order(state);
+            new_order |= node_order;
+        }
+
+        new_order
     }
 
     pub fn reset(&self) {

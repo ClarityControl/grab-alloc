@@ -10,6 +10,11 @@ pub struct AllocationId(usize);
 
 impl Order {
     #[inline(always)]
+    pub fn translate(order: usize) -> Self {
+        Self((1 << order.min(7)) as u8)
+    }
+
+    #[inline(always)]
     pub fn raw(&self) -> u8 { self.0 }
 
     #[inline(always)]
@@ -109,12 +114,12 @@ impl AllocationId {
     #[inline(always)]
     pub fn encode(
         frame_idx: usize,
-        tree_idx: usize,
+        region_idx: usize,
         order: Order,
     ) -> Self {
         let idx = (frame_idx) 
             | ((order.raw() as usize) << FRAME_IDX_SIZE)
-            | (tree_idx << ORDER_SIZE);
+            | (region_idx << ORDER_SIZE);
         Self(idx)
     }
 
@@ -127,12 +132,12 @@ impl AllocationId {
         Order::from(order as u8)
     }
 
-    pub fn set_tree_id(&mut self, tree_idx: usize) {
-        self.0 |= tree_idx << (FRAME_IDX_SIZE + ORDER_SIZE);
+    pub fn set_region_id(&mut self, region_idx: usize) {
+        self.0 |= region_idx << (FRAME_IDX_SIZE + ORDER_SIZE);
     }
 
     #[inline(always)]
-    pub fn get_tree_idx(&self) -> usize {
+    pub fn get_region_idx(&self) -> usize {
         self.0 >> (FRAME_IDX_SIZE + ORDER_SIZE)
     }
 }
