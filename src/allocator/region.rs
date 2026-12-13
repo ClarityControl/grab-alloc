@@ -130,11 +130,11 @@ impl Region2Mb {
         if state == 0 { return Order::from(0); }
         let mut shift = 1u64;
 
-        for i in 1..=6 {
+        for _ in 1..=6 {
             state &= state >> shift;
             shift <<= 1;
 
-            if state == 0 { return Order::from((1 << i) - 1); }
+            if state == 0 { return Order::translate(shift as usize - 1); }
         }
 
         Order::from(0x7F)

@@ -23,8 +23,8 @@ pub struct AllocatorConfig {
 pub struct HoarderMetadata<'a> {
     pub regions: &'a mut [Region2Mb],
 
-    pub summary0: &'a [&'a [AtomicU64]],
-    pub summary1: &'a [&'a [AtomicU64]],
+    pub summary0: &'a [PaddedAtomicU64],
+    pub summary1: &'a [PaddedAtomicU64],
 
     pub level0: &'a [AtomicU64],
 
@@ -34,11 +34,11 @@ pub struct HoarderMetadata<'a> {
 
 pub struct Hoarder<'a> {
     regions: &'a mut [Region2Mb],
-    summary: AvailabilitySummary<'a>,
     free_region_map: FreeRegionMap<'a>,
     owner: &'a [AtomicU16],
     range: &'a [[AtomicU64; 2]],
     config: AllocatorConfig,
+    summary: AvailabilitySummary<'a>,
 }
 
 impl<'a> Hoarder<'a> {
@@ -50,7 +50,7 @@ impl<'a> Hoarder<'a> {
         let summary = AvailabilitySummary::new(
             metadata.summary0,
             metadata.summary1,
-        );
+        );        
 
         let free_region_map = FreeRegionMap::new(metadata.level0);
 
@@ -65,7 +65,7 @@ impl<'a> Hoarder<'a> {
     }
 
     #[cold]
-    pub fn init_core_regions(&self, core_id: usize) {
+    pub fn init_core_regions(&self, core_id: usize, owned: &mut PerHandleOwnership) {
         let reserved_space = self.config.reserved_space_per_core;
         let min_regions = self.config.min_regions_held;
 
@@ -73,9 +73,10 @@ impl<'a> Hoarder<'a> {
         let end = start + min_regions;
 
         for i in start..end {
-            self.free_region_map.alloc_region(i);
-            self.summary.alloc_region(core_id, i);
+            self.free_region_map.alloc_tree(i);
+            self.summary.alloc_region(i);
             self.owner[i].store(core_id as u16, Relaxed);
+            owned[i / 64] |= 1 << (i % 64); 
         }
 
         let first_region = reserved_space * core_id;
@@ -87,9 +88,8 @@ impl<'a> Hoarder<'a> {
     #[inline(always)]
     pub fn alloc_region(&self, core_id: usize) -> Option<usize> {
         let reserved_space = self.config.reserved_space_per_core;
-        let region_block = (reserved_space * core_id) / 64;
-        if let Some(idx) = self.free_region_map.find_and_alloc_region(region_block) {
-            self.summary.alloc_region(core_id, idx);
+
+        if let Some(idx) = self.free_region_map.find_and_alloc_region(core_id, reserved_space) {
             self.range[core_id][0].fetch_min(idx as u64, Relaxed);
             self.range[core_id][1].fetch_max(idx as u64 + 1, Relaxed);
             self.owner[idx].store(core_id as u16, Relaxed);
@@ -99,10 +99,8 @@ impl<'a> Hoarder<'a> {
     }
 
     #[inline(always)]
-    pub fn free_region(&self, core_id: usize, idx: usize) {
-        self.summary.free_region(core_id, idx);
+    pub fn free_region(&self, idx: usize) {
         self.owner[idx].store(u16::MAX, Relaxed);
-        self.free_region_map.free_region(idx);
     }
 
     #[inline(always)]
@@ -118,7 +116,6 @@ impl<'a> Hoarder<'a> {
     #[inline(always)]
     pub fn free(&self, idx: AllocationId) {
         let region_idx = idx.get_region_idx();
-        let owner = self.owner[region_idx].load(Relaxed) as usize;
 
         let order = self.regions[region_idx].free(idx).raw() as u64;
 
@@ -127,15 +124,15 @@ impl<'a> Hoarder<'a> {
         let summary0_mask = order << summary0_idx;
 
         let summary1_block = region_idx / 64;
-        let summary1_idx = (summary0_idx % 8) * 8;
+        let summary1_idx = (summary0_block % 8) * 8;
         let summary1_mask = order << summary1_idx;
 
-        self.summary.summary0[owner][summary0_block].fetch_or(summary0_mask, Release);
-        self.summary.summary1[owner][summary1_block].fetch_or(summary1_mask, Release);
+        self.summary.summary0[summary0_block].0.fetch_or(summary0_mask, Release);
+        self.summary.summary1[summary1_block].0.fetch_or(summary1_mask, Release);
     }
 
     #[inline(always)]
-    pub fn alloc(&self, order: Order, core_id: usize) -> Option<AllocationId> {
+    pub fn alloc(&self, order: Order, core_id: usize, owned: &PerHandleOwnership) -> Option<AllocationId> {
         // Load counter and range
         let start = self.range[core_id][0].load(Relaxed) as usize;
         let end = self.range[core_id][1].load(Relaxed) as usize;
@@ -150,64 +147,74 @@ impl<'a> Hoarder<'a> {
         let mut summary0_start_mask = !((1usize << ((start % 8) * 8)) - 1);
 
         while summary1_start < summary1_end {
-            let mut summary1_block = self.summary.summary1[core_id][summary1_start]
-                .load(Relaxed) as usize
-                & mask;
-            // println!("SUMMARY1 BLOCK: {summary1_block}");
-            while summary1_block != 0 {
-                let shift = (summary1_block.trailing_zeros() / 8) as usize;
-                let summary1_mask = u64::MAX & !(0x7F << (shift * 8));
+            if owned[summary1_start] != 0 {
+                let mut summary1_block = self.summary.summary1[summary1_start]
+                    .0.load(Relaxed) as usize
+                    & mask;
 
-                let summary0_block_idx = summary1_start * 8 + shift;
-                let mut summary0_block = self.summary.summary0[core_id][summary0_block_idx]
-                    .load(Relaxed) as usize
-                    & mask
-                    & summary0_start_mask;
+                while summary1_block != 0 {
+                    let shift = (summary1_block.trailing_zeros() / 8) as usize;
 
-                let mut new_order = Order::from(0);
+                    let summary0_block_idx = summary1_start * 8 + shift;
+                    if summary0_block_idx != start / 8 { summary0_start_mask = usize::MAX; }
+                    let mut summary0_block = self.summary.summary0[summary0_block_idx]
+                        .0.load(Relaxed) as usize
+                        & mask
+                        & summary0_start_mask;
 
-                while summary0_block != 0 {
-                    let region_shift = (summary0_block.trailing_zeros() / 8) as usize;
-                    let region_idx = summary0_block_idx * 8 + region_shift;
+                    if (owned[summary1_start] & (0xFF << (shift * 8))) != 0 {
+                        let mut new_order = Order::from(0);
 
-                    let (alloc_idx, mut ord) = self.regions[region_idx]
-                        .alloc(order);
-                    if let Some(mut alloc_idx) = alloc_idx {
-                        alloc_idx.set_region_id(region_idx);
-                        return Some(alloc_idx);
+                        while summary0_block != 0 {
+                            let region_shift = (summary0_block.trailing_zeros() / 8) as usize;
+                            let region_idx = summary0_block_idx * 8 + region_shift;
+                            
+                            if self.owner[region_idx].load(Relaxed) == core_id as u16 {
+                                let (alloc_idx, mut ord) = self.regions[region_idx]
+                                    .alloc(order);
+                                if let Some(mut alloc_idx) = alloc_idx {
+                                    alloc_idx.set_region_id(region_idx);
+                                    return Some(alloc_idx);
+                                }
+
+                                let mask = !(0x7F << (region_shift * 8)) | ((ord.raw() as u64) << (region_shift * 8));
+                                self.summary.summary0[summary0_block_idx].0.fetch_and(mask, AcqRel);
+
+                                let check = self.regions[region_idx].greatest_free_order();
+                                if check > ord {
+                                    let mask = (check.raw() as u64) << (region_shift * 8);
+                                    self.summary.summary0[summary0_block_idx].0.fetch_or(mask, AcqRel);
+                                    ord = check;
+                                }
+                                
+                                new_order |= ord;
+                            }
+
+                            summary0_block &= summary0_block - 1;
+                        }
+
+                        let new_order_mask = !(0x7F << (shift * 8)) | (new_order.raw() as u64) << (shift * 8);
+                        self.summary.summary1[summary1_start].0.fetch_and(new_order_mask, AcqRel);
+                        
+                        summary0_block = self.summary.summary0[summary0_block_idx]
+                            .0.load(Relaxed) as usize
+                            & mask
+                            & summary0_start_mask;
+
+                        let mut order_check = 0usize;
+                        while summary0_block != 0 {
+                            summary0_block &= !((SEARCH_MASK << order_check) as usize);
+                            order_check += 1;
+                        }
+
+                        if order_check > new_order.as_num() { 
+                            let mask = (Order::translate(order_check).raw() as u64) << (shift * 8);
+                            self.summary.summary1[summary1_start].0.fetch_or(mask, AcqRel); }
                     }
 
-                    let mask = u64::MAX & !(0xFF << shift) | ((ord.raw() as u64) << shift);
-                    self.summary.summary0[core_id][summary0_block].fetch_or(mask, AcqRel);
-
-                    let check = self.regions[region_idx].greatest_free_order();
-                    if check != ord {
-                        let mask = u64::MAX & !(0xFF << shift) | ((check.raw() as u64) << shift);
-                        self.summary.summary0[core_id][summary0_block].fetch_or(mask, AcqRel);
-                        ord = check;
-                    }
-                    
-                    new_order |= ord;
-                    summary0_block &= summary0_block - 1;
+                    summary1_block &= summary1_block - 1;
+                    summary0_start_mask = usize::MAX;
                 }
-
-                let new_order_mask = u64::MAX & !(0xFF << (shift * 8)) | ((new_order.raw() as u64) << (shift * 8));
-                let old = self.summary.summary1[core_id][summary1_start].fetch_and(new_order_mask, AcqRel);
-                // println!("NEW SUMMARY1: {:#b}", counter.summary1[summary1_start].load(Relaxed));
-                summary0_block = self.summary.summary0[core_id][summary0_block_idx]
-                    .load(Relaxed) as usize
-                    & mask
-                    & summary0_start_mask;
-
-                let mut order_check = 0usize;
-                while summary0_block != 0 {
-                    summary0_block &= !((SEARCH_MASK << order_check) as usize);
-                    order_check += 1;
-                }
-
-                if order_check > new_order.as_num() { self.summary.summary1[core_id][summary1_start].fetch_or(old, AcqRel); }
-                summary1_block &= (summary1_block - 1);
-                summary0_start_mask = usize::MAX;
             }
 
             summary1_start += 1;
@@ -237,26 +244,29 @@ impl<'a> Hoarder<'a> {
     }
 }
 
+type PerHandleOwnership = &'static mut [u64];
 
 pub struct Handle {
     pub core_id: usize,
-    allocator: &'static Hoarder<'static>,
+    owned: PerHandleOwnership,
+    allocator: &'static Hoarder<'static>,    
 }
 
 impl Handle {
     #[allow(clippy::new_without_default)]
-    pub fn new(core_id: usize, allocator: &'static Hoarder<'static>) -> Self {
-        allocator.init_core_regions(core_id);
-        Self { core_id, allocator }
+    pub fn new(core_id: usize, mut owned: PerHandleOwnership, allocator: &'static Hoarder<'static>) -> Self {
+        allocator.init_core_regions(core_id, &mut owned);
+        Self { core_id, owned, allocator }
     }
 
     pub fn alloc(&mut self, order_raw: usize) -> Option<AllocationId> {
         let order = Order::translate(order_raw);
-        if let Some(alloc_idx) = self.allocator.alloc(order, self.core_id) {
+        if let Some(alloc_idx) = self.allocator.alloc(order, self.core_id, &self.owned) {
             return Some(alloc_idx);
         }
 
         let idx = self.allocator.alloc_region(self.core_id)?;
+        self.owned[idx / 64] |= 1 << (idx % 64);
         self.allocator.try_alloc(idx, order)
     }
 
@@ -266,57 +276,49 @@ impl Handle {
 }
 
 #[repr(C, align(64))]
+pub struct PaddedAtomicU64(pub AtomicU64);
+#[repr(C, align(64))]
 pub struct AvailabilitySummary<'a> {
-    pub summary0: &'a [&'a [AtomicU64]],
-    pub summary1: &'a [&'a [AtomicU64]],
+    pub summary0: &'a [PaddedAtomicU64],
+    pub summary1: &'a [PaddedAtomicU64],
 }
 
 impl<'a> AvailabilitySummary<'a> {
     #[allow(clippy::new_without_default)]
     #[cold]
-    pub const fn new(
-        summary0: &'a [&'a [AtomicU64]],
-        summary1: &'a [&'a [AtomicU64]],
-    ) -> Self {
-        Self {
-            summary0,
-            summary1,
-        }
+    pub const fn new(summary0: &'a [PaddedAtomicU64], summary1: &'a [PaddedAtomicU64]) -> Self {
+        Self { summary0, summary1 }
     }
-
+    
     #[inline(always)]
-    pub fn alloc_region(&self, core_id: usize, idx: usize) {
+    pub fn alloc_region(&self, idx: usize) {
         let summary0_block = idx / 8;
         let summary0_idx = (idx % 8) * 8;
 
         let summary1_block = idx / 64;
         let summary1_idx = (summary0_block % 8) * 8;
 
-        self.summary0[core_id][summary0_block].fetch_or(0xFF << summary0_idx, Relaxed);
-        self.summary1[core_id][summary1_block].fetch_or(0xFF << summary1_idx, Relaxed);
+        self.summary0[summary0_block].0.fetch_or(0xFF << summary0_idx, Relaxed);
+        self.summary1[summary1_block].0.fetch_or(0xFF << summary1_idx, Relaxed);
     }
 
     #[inline(always)]
-    pub fn free_region(&self, core_id: usize, idx: usize) {
+    pub fn free_region(&self, idx: usize) {
         let summary0_block = idx / 8;
         let summary0_idx = (idx % 8) * 8;
 
         let summary0_mask = !(0xFF << summary0_idx);
-        self.summary0[core_id][summary0_block].fetch_and(summary0_mask, Relaxed);
+        self.summary0[summary0_block].0.fetch_and(summary0_mask, Relaxed);
     }
 
     #[cold]
     pub fn reset(&self) {
-        for summary in self.summary0 {
-            for word in summary.iter() {
-                word.store(0, Relaxed);
-            }
+        for word in self.summary0 {
+            word.0.store(u64::MAX, Relaxed);
         }
 
-        for summary in self.summary1 {
-            for word in summary.iter() {
-                word.store(0, Relaxed);
-            }
+        for word in self.summary1 {
+            word.0.store(u64::MAX, Relaxed);
         }
     } 
 }
@@ -334,21 +336,25 @@ impl<'a> FreeRegionMap<'a> {
         }
     }
 
-    pub fn find_and_alloc_region(&self, region_block: usize) -> Option<usize> {
-        let mut word = self.level0[region_block].load(Relaxed);
-        while word != 0 {
-            let idx = word.trailing_zeros() as usize;
-            let bit = 1u64 << idx;
-            let prev_state = self.level0[region_block].fetch_and(!bit, Acquire);
-            if prev_state & bit != 0 {
-                return Some(region_block * 64 + idx);
+    pub fn find_and_alloc_region(&self, core_id: usize, reserved_space: usize) -> Option<usize> {
+        let start_region = core_id * reserved_space;
+        let start = start_region / 64;
+        
+        for(i, word_atomic) in self.level0[start..].iter().enumerate() {
+            let mut word = word_atomic.load(Relaxed);
+            while word != 0 {
+                let idx = word.trailing_zeros() as usize;
+                let bit = 1u64 << idx;
+                let prev_state = word_atomic.fetch_and(!bit, Acquire);
+                if prev_state & bit != 0 {
+                    return Some((start + i) * 64 + idx);
+                }
+                word &= !bit;
             }
-            word &= !bit;
         }
 
-        for(i, word_atomic) in self.level0.iter().enumerate() {
-            if i == region_block { continue; }
-            word = word_atomic.load(Relaxed);
+        for(i, word_atomic) in self.level0[0..start].iter().enumerate() {
+            let mut word = word_atomic.load(Relaxed);
             while word != 0 {
                 let idx = word.trailing_zeros() as usize;
                 let bit = 1u64 << idx;
@@ -363,17 +369,17 @@ impl<'a> FreeRegionMap<'a> {
     }
 
     #[inline(always)]
-    pub fn free_region(&self, region_idx: usize) {
-        let level0_bit_idx = region_idx % 64;
-        let level0_idx = region_idx / 64;
+    pub fn free_tree(&self, tree_idx: usize) {
+        let level0_bit_idx = tree_idx % 64;
+        let level0_idx = tree_idx / 64;
 
         self.level0[level0_idx].fetch_or(1 << level0_bit_idx, Release);
     }
 
     #[inline(always)]
-    pub fn alloc_region(&self, region_idx: usize) {
-        let level0_bit_idx = region_idx % 64;
-        let level0_idx = region_idx / 64;
+    pub fn alloc_tree(&self, tree_idx: usize) {
+        let level0_bit_idx = tree_idx % 64;
+        let level0_idx = tree_idx / 64;
 
         self.level0[level0_idx].fetch_and(!(1 << level0_bit_idx), Release);
     }
