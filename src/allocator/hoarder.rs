@@ -50,7 +50,7 @@ impl<'a> Hoarder<'a> {
         let summary = AvailabilitySummary::new(
             metadata.summary0,
             metadata.summary1,
-        );        
+        );
 
         let free_region_map = FreeRegionMap::new(metadata.level0);
 
@@ -76,7 +76,7 @@ impl<'a> Hoarder<'a> {
             self.free_region_map.alloc_tree(i);
             self.summary.alloc_region(i);
             self.owner[i].store(core_id as u16, Relaxed);
-            owned[i / 64] |= 1 << (i % 64); 
+            owned[i / 64] |= 1 << (i % 64);
         }
 
         let first_region = reserved_space * core_id;
@@ -144,86 +144,125 @@ impl<'a> Hoarder<'a> {
         let mut summary1_start = start / 64;
         let summary1_end = end.div_ceil(64);
 
-        let mut summary0_start_mask = !((1usize << ((start % 8) * 8)) - 1);
-
+        let mut summary0_mask = !((1usize << ((start % 8) * 8)) - 1) & mask;
+        
+        // Iterate from the starting summary1 block to the end
         while summary1_start < summary1_end {
+            // Only proceed if any tree in this blockis owned.
             if owned[summary1_start] != 0 {
-                let mut summary1_block = self.summary.summary1[summary1_start]
-                    .0.load(Relaxed) as usize
-                    & mask;
+                let mut summary1_block = self.summary.load_summary1(summary1_start, mask);
 
                 while summary1_block != 0 {
-                    let shift = (summary1_block.trailing_zeros() / 8) as usize;
+                    let lane = (summary1_block.trailing_zeros() / 8) as usize;
 
-                    let summary0_block_idx = summary1_start * 8 + shift;
-                    if summary0_block_idx != start / 8 { summary0_start_mask = usize::MAX; }
-                    let mut summary0_block = self.summary.summary0[summary0_block_idx]
-                        .0.load(Relaxed) as usize
-                        & mask
-                        & summary0_start_mask;
+                    let summary0_block_idx = summary1_start * 8 + lane;
+                    if summary0_block_idx != start / 8 { summary0_mask = mask; }
 
-                    if (owned[summary1_start] & (0xFF << (shift * 8))) != 0 {
-                        let mut new_order = Order::from(0);
+                    let summary0_block = self.summary.load_summary0(summary0_block_idx, summary0_mask);
 
-                        while summary0_block != 0 {
-                            let region_shift = (summary0_block.trailing_zeros() / 8) as usize;
-                            let region_idx = summary0_block_idx * 8 + region_shift;
-                            
-                            if self.owner[region_idx].load(Relaxed) == core_id as u16 {
-                                let (alloc_idx, mut ord) = self.regions[region_idx]
-                                    .alloc(order);
-                                if let Some(mut alloc_idx) = alloc_idx {
-                                    alloc_idx.set_region_id(region_idx);
-                                    return Some(alloc_idx);
-                                }
+                    if (owned[summary1_start] & byte_lane_mask(lane)) != 0 {
+                        let (alloc_idx, new_order) = 
+                            self.scan_summary0_block(core_id, order, summary0_block_idx, summary0_block);
 
-                                let mask = !(0x7F << (region_shift * 8)) | ((ord.raw() as u64) << (region_shift * 8));
-                                self.summary.summary0[summary0_block_idx].0.fetch_and(mask, AcqRel);
+                        if alloc_idx.is_some() { return alloc_idx; }
 
-                                let check = self.regions[region_idx].greatest_free_order();
-                                if check > ord {
-                                    let mask = (check.raw() as u64) << (region_shift * 8);
-                                    self.summary.summary0[summary0_block_idx].0.fetch_or(mask, AcqRel);
-                                    ord = check;
-                                }
-                                
-                                new_order |= ord;
-                            }
-
-                            summary0_block &= summary0_block - 1;
-                        }
-
-                        let new_order_mask = !(0x7F << (shift * 8)) | (new_order.raw() as u64) << (shift * 8);
+                        let new_order_mask = !byte_lane_mask(lane) | place_lane_bits(new_order.raw(), lane);
                         self.summary.summary1[summary1_start].0.fetch_and(new_order_mask, AcqRel);
                         
-                        summary0_block = self.summary.summary0[summary0_block_idx]
-                            .0.load(Relaxed) as usize
-                            & mask
-                            & summary0_start_mask;
+                        let summary0_block = self.summary.load_summary0(summary0_block_idx, summary0_mask);
 
-                        let mut order_check = 0usize;
-                        while summary0_block != 0 {
-                            summary0_block &= !((SEARCH_MASK << order_check) as usize);
-                            order_check += 1;
-                        }
-
-                        if order_check > new_order.as_num() { 
-                            let mask = (Order::translate(order_check).raw() as u64) << (shift * 8);
-                            self.summary.summary1[summary1_start].0.fetch_or(mask, AcqRel); }
+                        self.reconcile_summary1(
+                            summary1_start,
+                            summary0_block,
+                            order,
+                            lane
+                        );
                     }
 
                     summary1_block &= summary1_block - 1;
-                    summary0_start_mask = usize::MAX;
+                    summary0_mask = mask;
                 }
             }
 
             summary1_start += 1;
-            summary0_start_mask = usize::MAX;           
+            summary0_mask = mask;
         }
 
         None
     }
 
+    #[inline(always)]
+    fn scan_summary0_block(
+        &self, 
+        core_id: usize,
+        order: Order,
+        summary0_block_idx: usize,
+        mut summary0_block: usize
+    ) -> (Option<AllocationId>, Order) {        
+        // The maximum order tracked across different trees in the summary0 block.
+        let mut new_order = Order::from(0);
+
+        while summary0_block != 0 {
+            // Calculate the lane and idx of each region in the block.
+            let region_lane = (summary0_block.trailing_zeros() / 8) as usize;
+            let region_idx = summary0_block_idx * 8 + region_lane;
+            
+            // Allocate only if the tree is owned by the calling core.
+            if self.owner[region_idx].load(Relaxed) == core_id as u16 {
+                let (alloc_idx, mut ord) = 
+                    self.regions[region_idx].alloc(order);
+
+                // If allocation was successful, add the tree id and return.
+                if let Some(mut alloc_idx) = alloc_idx {
+                    alloc_idx.set_region_id(region_idx);
+                    return (Some(alloc_idx), Order::from(0));
+                }
+
+                // If the allocation failed, update summary0
+                let mask = !byte_lane_mask(region_lane) | place_lane_bits(ord.raw(), region_lane);
+                self.summary.summary0[summary0_block_idx].0.fetch_and(mask, AcqRel);
+
+                // If a free happened concurrently, we might end up leaving the state stale low.
+                // Check the greatest free order of the region again.
+                let check = self.regions[region_idx].greatest_free_order();
+
+                // If it is higher, reconcile summary0 with the new order.
+                if check > ord {
+                    let mask = place_lane_bits(check.raw(), region_lane);
+                    self.summary.summary0[summary0_block_idx].0.fetch_or(mask, AcqRel);
+                    ord = check;
+                }
+                
+                new_order |= ord;
+            }
+
+            summary0_block &= summary0_block - 1;
+        }
+
+        (None, new_order)
+    }
+
+    #[inline(always)]
+    fn reconcile_summary1(
+        &self,
+        summary1_idx: usize,
+        mut summary0_block: usize,
+        order: Order,
+        lane: usize
+    ) {
+        let mut order_check = 0usize;
+        while summary0_block != 0 {
+            summary0_block &= !((SEARCH_MASK << order_check) as usize);
+            order_check += 1;
+        }
+
+        if order_check > order.as_num() { 
+            let mask = place_lane_bits(Order::translate(order_check).raw(), lane);
+            self.summary.summary1[summary1_idx].0.fetch_or(mask, AcqRel);
+        }
+    }
+
+    #[cold]
     pub fn reset(&self) {
         self.free_region_map.reset();
 
@@ -311,6 +350,16 @@ impl<'a> AvailabilitySummary<'a> {
         self.summary0[summary0_block].0.fetch_and(summary0_mask, Relaxed);
     }
 
+    #[inline(always)]
+    pub fn load_summary1(&self, idx: usize, mask: usize) -> usize {
+        (self.summary1[idx].0.load(Relaxed) as usize) & mask
+    }
+
+    #[inline(always)]
+    pub fn load_summary0(&self, idx: usize, mask: usize) -> usize {
+        (self.summary0[idx].0.load(Relaxed) as usize) & mask
+    }
+
     #[cold]
     pub fn reset(&self) {
         for word in self.summary0 {
@@ -391,3 +440,13 @@ impl<'a> FreeRegionMap<'a> {
         }
     }
 }   
+
+#[inline(always)]
+fn byte_lane_mask(lane: usize) -> u64 {
+    0xFF << (lane * 8)
+}
+
+#[inline(always)]
+fn place_lane_bits(val: u8, lane: usize) -> u64 {
+    (val as u64) << (lane * 8)
+}
