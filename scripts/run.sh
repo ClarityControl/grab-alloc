@@ -2,12 +2,16 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-RUNNER_MANIFEST="${RUNNER_MANIFEST:-$SCRIPT_DIR/../Cargo.toml}"
 RUNNER_BIN="${RUNNER_BIN:-}"
 OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/results}"
 MAX_THREADS="${MAX_THREADS:-16}"
 ITERATIONS="${ITERATIONS:-20}"
 ORDERS="${ORDERS:-0 1 2 3 4 5 6 9}"
+
+MEMORY_GIB="${MEMORY_GIB:-8}"
+
+RUNNER_MANIFEST="${RUNNER_MANIFEST:-$SCRIPT_DIR/../Cargo.toml}"
+LLFREE_MANIFEST="${LLFREE_MANIFEST:-$SCRIPT_DIR/../../llfree-rs/eval/Cargo.toml}"
 
 if (( MAX_THREADS <= 0 || MAX_THREADS > 16 )); then
     echo "MAX_THREADS=$MAX_THREADS must be between 1 and 16" >&2
@@ -35,12 +39,33 @@ mkdir -p "$OUT_DIR"
 HOARDER_X="$(IFS=,; echo "${THREAD_VALUES[*]}")"
 HOARDER_ORDERS="$(IFS=,; echo "${ORDER_VALUES[*]}")"
 
+LLFREE_X_ARGS=()
+for n in "${THREAD_VALUES[@]}"; do
+    LLFREE_X_ARGS+=(--x "$n")
+done
+
+LLFREE_ORDER_ARGS=()
+for n in "${ORDER_VALUES[@]}"; do
+    LLFREE_ORDER_ARGS+=(--order "$n")
+done
+
+
 run_runner() {
     if [[ -n "$RUNNER_BIN" ]]; then
         "$RUNNER_BIN" "$@"
     else
         cargo bench --locked --manifest-path "$RUNNER_MANIFEST" --bench runner -- "$@"
     fi
+}
+
+run_llfree() {
+    RUST_LOG="${LLFREE_RUST_LOG:-off}" cargo run \
+        --quiet \
+        --locked \
+        --release \
+        --manifest-path "$LLFREE_MANIFEST" \
+        --bin bench \
+        -- "$@"
 }
 
 for bench in "${BENCHMARKS[@]}"; do
@@ -51,6 +76,18 @@ for bench in "${BENCHMARKS[@]}"; do
             exit 2
             ;;
     esac
+
+    echo "== $bench: LLFree =="
+
+    run_llfree \
+        "$bench" LLFree \
+        --threads "$MAX_THREADS" \
+        --iterations "$ITERATIONS" \
+        --memory "$MEMORY_GIB" \
+        --stride 1 \
+        --outfile "$OUT_DIR/llfree_${bench}.csv" \
+        "${LLFREE_X_ARGS[@]}" \
+        "${LLFREE_ORDER_ARGS[@]}"
 
     echo "== $bench: HOARDER =="
     run_runner \
