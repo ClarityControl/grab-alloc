@@ -1,7 +1,7 @@
 //! hoarder.rs
 use crate::allocator::{region::Region2Mb, types::{AllocationId, Order}};
 
-use std::{
+use core::{
     sync::atomic::{
         AtomicU16, AtomicU64,
         Ordering::{AcqRel, Acquire, Relaxed, Release},

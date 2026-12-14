@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-RUNNER_MANIFEST="${RUNNER_MANIFEST:-$SCRIPT_DIR/../../Cargo.toml}"
+RUNNER_MANIFEST="${RUNNER_MANIFEST:-$SCRIPT_DIR/../Cargo.toml}"
 RUNNER_BIN="${RUNNER_BIN:-}"
 OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/results}"
 MAX_THREADS="${MAX_THREADS:-16}"
@@ -39,7 +39,7 @@ run_runner() {
     if [[ -n "$RUNNER_BIN" ]]; then
         "$RUNNER_BIN" "$@"
     else
-        cargo run --locked --release --manifest-path "$RUNNER_MANIFEST" -- "$@"
+        cargo bench --locked --manifest-path "$RUNNER_MANIFEST" --bench runner -- "$@"
     fi
 }
 

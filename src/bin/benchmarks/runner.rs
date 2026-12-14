@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicU16, AtomicU64};
 use std::sync::{Barrier, OnceLock};
 use std::time::Instant;
 
-use crate::allocator::hoarder::{
+use hoarder::allocator::hoarder::{
     AllocatorConfig, Handle, Hoarder, HoarderMetadata, PaddedAtomicU64,
 };
-use crate::allocator::region::Region2Mb;
-use crate::allocator::types::AllocationId;
+use hoarder::allocator::region::Region2Mb;
+use hoarder::allocator::types::AllocationId;
 
 const FRAME_SIZE_BYTES: usize = 4096;
 const GIB: usize = 1024 * 1024 * 1024;
@@ -182,7 +182,7 @@ fn parse_list(value: &str) -> Vec<usize> {
         .collect()
 }
 
-pub fn run_benchmark() {
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.as_slice() == ["--print-memory-gib"] {
         assert_eq!(

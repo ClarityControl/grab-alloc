@@ -3,6 +3,14 @@ name = "hoarder"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "hoarder"
+
+[[bench]]
+name = "runner"
+harness = false
+path = "src/bin/benchmarks/runner.rs"
+
 [dependencies]
 libc = "0.2"
 

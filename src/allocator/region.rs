@@ -1,6 +1,6 @@
 //! region.rs
 
-use std::sync::atomic::{AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use core::sync::atomic::{AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
 use crate::allocator::types::{AllocationId, Order};
 

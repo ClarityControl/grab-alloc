@@ -1,4 +1,4 @@
-use std::ops::BitOrAssign;
+use core::ops::BitOrAssign;
 
 #[repr(transparent)]
 #[derive(Clone, Copy)]
@@ -38,19 +38,11 @@ impl PartialEq for Order {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
-
-    // fn ne(&self, other: &Self) -> bool {
-    //     self.0 != other.0
-    // }
 }
 impl PartialEq<usize> for Order {
     fn eq(&self, other: &usize) -> bool {
         self.as_num() == *other
     }
-
-    // fn ne(&self, other: &usize) -> bool {
-    //     self.as_num() != *other
-    // }
 }
 
 impl PartialOrd for Order {
@@ -70,7 +62,7 @@ impl PartialOrd for Order {
         self.0 < other.0
     }
 
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         self.0.partial_cmp(&other.0)
     }
 }
@@ -91,7 +83,7 @@ impl PartialOrd<usize> for Order {
         self.as_num() < *other
     }
 
-    fn partial_cmp(&self, other: &usize) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &usize) -> Option<core::cmp::Ordering> {
         self.as_num().partial_cmp(other)
     }
 }
