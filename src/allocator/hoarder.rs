@@ -138,7 +138,7 @@ impl<'a> Hoarder<'a> {
         let end = self.range[core_id][1].load(Relaxed) as usize;
 
         // Mask to use in this search
-        let mask = (SEARCH_MASK << order.as_num()) as usize;
+        let mask = (SEARCH_MASK << order.as_num().min(7)) as usize;
 
         // Summary1 traversal indices
         let mut summary1_start = start / 64;
@@ -174,7 +174,7 @@ impl<'a> Hoarder<'a> {
                         self.reconcile_summary1(
                             summary1_start,
                             summary0_block,
-                            order,
+                            new_order,
                             lane
                         );
                     }

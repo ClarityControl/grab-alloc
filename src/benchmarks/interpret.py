@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Summarize Forest/LLFree benchmark CSVs and build a standalone HTML report."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import html
+import json
+import statistics
+from collections import defaultdict
+from pathlib import Path
+
+WORKLOADS = ("bulk", "repeat", "rand")
+REQUIRED = {"alloc", "x", "order", "iteration", "memory", "get_avg", "put_avg"}
+
+
+def workload_from_name(path: Path) -> str | None:
+    for workload in WORKLOADS:
+        if path.stem.endswith("_" + workload) or path.stem == workload:
+            return workload
+    return None
+
+
+def read_results(input_dir: Path) -> tuple[list[dict], list[str]]:
+    rows: list[dict] = []
+    warnings: list[str] = []
+    files = sorted(input_dir.rglob("*.csv"))
+    if not files:
+        raise SystemExit(f"No CSV files found under {input_dir}")
+
+    for path in files:
+        workload = workload_from_name(path)
+        if workload is None:
+            warnings.append(f"Skipped {path}: filename does not end in a known workload name")
+            continue
+        try:
+            with path.open(newline="", encoding="utf-8-sig") as stream:
+                reader = csv.DictReader(stream)
+                if not reader.fieldnames or not REQUIRED.issubset(reader.fieldnames):
+                    warnings.append(f"Skipped {path}: required benchmark columns are missing")
+                    continue
+                for line, raw in enumerate(reader, start=2):
+                    try:
+                        rows.append(
+                            {
+                                "workload": workload,
+                                "allocator": raw["alloc"],
+                                "threads": int(raw["x"]),
+                                "order": int(raw["order"]),
+                                "iteration": int(raw["iteration"]),
+                                "memory_gib": float(raw.get("memory") or "nan"),
+                                "get_avg": float(raw["get_avg"]),
+                                "put_avg": float(raw["put_avg"]),
+                                "get_min": float(raw.get("get_min") or "nan"),
+                                "get_max": float(raw.get("get_max") or "nan"),
+                                "put_min": float(raw.get("put_min") or "nan"),
+                                "put_max": float(raw.get("put_max") or "nan"),
+                                "total_ms": float(raw.get("total") or "nan"),
+                                "allocs_per_worker": int(raw.get("allocs") or 0),
+                                "source": path.name,
+                            }
+                        )
+                    except (TypeError, ValueError, KeyError) as error:
+                        warnings.append(f"Skipped {path}:{line}: invalid row ({error})")
+        except OSError as error:
+            warnings.append(f"Could not read {path}: {error}")
+
+    if not rows:
+        raise SystemExit(f"No valid benchmark rows found under {input_dir}")
+    return rows, warnings
+
+
+def summarize(rows: list[dict]) -> list[dict]:
+    grouped: dict[tuple, list[dict]] = defaultdict(list)
+    for row in rows:
+        key = (row["workload"], row["allocator"], row["threads"], row["order"])
+        grouped[key].append(row)
+
+    summary = []
+    for (workload, allocator, threads, order), samples in sorted(grouped.items()):
+        summary.append(
+            {
+                "workload": workload,
+                "allocator": allocator,
+                "threads": threads,
+                "order": order,
+                "iterations": len(samples),
+                "memory_gib": statistics.median(r["memory_gib"] for r in samples),
+                "get_avg_median_ns": statistics.median(r["get_avg"] for r in samples),
+                "put_avg_median_ns": statistics.median(r["put_avg"] for r in samples),
+                "get_avg_min_ns": min(r["get_avg"] for r in samples),
+                "get_avg_max_ns": max(r["get_avg"] for r in samples),
+                "put_avg_min_ns": min(r["put_avg"] for r in samples),
+                "put_avg_max_ns": max(r["put_avg"] for r in samples),
+                "allocs_per_worker": samples[0]["allocs_per_worker"],
+                "source_files": ";".join(sorted({r["source"] for r in samples})),
+            }
+        )
+    return summary
+
+
+def write_summary_csv(path: Path, summary: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(summary[0]))
+        writer.writeheader()
+        writer.writerows(summary)
+
+
+def write_html(path: Path, summary: list[dict], warnings: list[str], input_dir: Path) -> None:
+    workloads = sorted({row["workload"] for row in summary})
+    orders = sorted({row["order"] for row in summary})
+    data = json.dumps(summary, separators=(",", ":")).replace("</", "<\\/")
+    workload_options = "".join(
+        f'<option value="{html.escape(value)}">{html.escape(value)}</option>' for value in workloads
+    )
+    order_options = "".join(
+        f'<option value="{value}">Order {value} ({4 * (1 << value)} KiB)</option>'
+        for value in orders
+    )
+    warning_html = ""
+    if warnings:
+        warning_html = "<details><summary>Import notes</summary><ul>" + "".join(
+            f"<li>{html.escape(message)}</li>" for message in warnings
+        ) + "</ul></details>"
+
+    document = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Allocator benchmark report</title>
+<style>
+:root{color-scheme:light dark;font:15px/1.45 system-ui,sans-serif;--bg:#f5f7fa;--card:#fff;--ink:#17202a;--muted:#5d6d7e;--line:#d5dce3;--accent:#1769aa}
+@media(prefers-color-scheme:dark){:root{--bg:#111820;--card:#1b2631;--ink:#edf2f7;--muted:#aab7c4;--line:#3b4b59;--accent:#70b7f0}}
+body{margin:0;background:var(--bg);color:var(--ink)}main{max-width:1200px;margin:auto;padding:28px 20px 60px}h1{margin:0 0 4px}h2{font-size:1.15rem;margin:0 0 10px}.sub,.note{color:var(--muted)}.controls{display:flex;gap:14px;flex-wrap:wrap;margin:24px 0}.controls label{display:grid;gap:5px;color:var(--muted)}select{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);padding:8px 12px;border-radius:7px}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;margin:14px 0;box-shadow:0 2px 8px #0000000a}svg{width:100%;height:auto;min-height:300px}.legend{display:flex;gap:16px;flex-wrap:wrap;color:var(--muted);margin:8px 0 0}.legend span{white-space:nowrap}.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th,td{text-align:right;padding:8px 9px;border-bottom:1px solid var(--line);white-space:nowrap}th{color:var(--muted);font-weight:600;position:sticky;top:0;background:var(--card)}th:first-child,td:first-child{text-align:left} .table-wrap{overflow:auto;max-height:520px}details{margin:14px 0;color:var(--muted)}
+</style></head><body><main>
+<h1>Allocator benchmark report</h1><div class="sub">Input: INPUT_PATH · generated from benchmark CSV files</div>
+<p class="note">Points show the median of <code>get_avg</code>/<code>put_avg</code> across measured iterations (nanoseconds per operation). Table ranges show the low-to-high iteration averages. Source CSV min/max columns are worker timing bounds within a run; neither range is a confidence interval.</p>
+<div class="controls"><label>Workload<select id="workload">WORKLOAD_OPTIONS</select></label><label>Allocation order<select id="order">ORDER_OPTIONS</select></label><label>Metric<select id="metric"><option value="get_avg_median_ns">Allocation latency (get)</option><option value="put_avg_median_ns">Free latency (put)</option></select></label></div>
+<section class="card"><h2 id="chart-title"></h2><svg id="chart" viewBox="0 0 900 430" role="img" aria-label="Latency by thread count"></svg><div id="legend" class="legend"></div></section>
+<section class="card"><h2>Selected case summary</h2><p id="parity-warning" class="note"></p><div class="table-wrap"><table><thead><tr><th>Allocator</th><th>Threads</th><th>Order</th><th>Memory (GiB)</th><th>Iterations</th><th>Get median (ns/op)</th><th>Get run range</th><th>Put median (ns/op)</th><th>Put run range</th><th>Allocs/worker</th></tr></thead><tbody id="table"></tbody></table></div></section>
+WARNINGS
+<p class="sub">Summary values are medians over the rows found for each workload, allocator, thread count, and order. Run more iterations for a more stable comparison.</p>
+</main><script>
+const DATA=DATA_JSON;
+const COLORS=["#1769aa","#d35400","#16834a","#8e44ad","#c0392b","#117a8b","#7d6608"];
+const $=id=>document.getElementById(id);
+const fmt=n=>Number.isFinite(n)?new Intl.NumberFormat(undefined,{maximumFractionDigits:1}).format(n):"—";
+function render(){
+ const workload=$("workload").value, order=Number($("order").value), metric=$("metric").value;
+ const rows=DATA.filter(r=>r.workload===workload&&r.order===order);
+ const threads=[...new Set(rows.map(r=>r.threads))].sort((a,b)=>a-b);
+ const allocators=[...new Set(rows.map(r=>r.allocator))].sort();
+ $("chart-title").textContent=`${workload} · order ${order} · ${$("metric").selectedOptions[0].text}`;
+ const svg=$("chart"), W=900,H=430,L=76,R=24,T=24,B=60, plotW=W-L-R,plotH=H-T-B;
+ if(!rows.length){svg.innerHTML="<text x='450' y='200' text-anchor='middle'>No rows for this selection</text>";$("legend").innerHTML="";$("table").innerHTML="";return}
+ const maxValue=Math.max(...rows.map(r=>r[metric]),1), top=maxValue*1.12;
+ const x=i=>threads.length===1?L+plotW/2:L+i*plotW/(threads.length-1), y=v=>T+plotH-(v/top)*plotH;
+ let parts=[];
+ for(let i=0;i<=5;i++){const v=top*i/5, yy=y(v);parts.push(`<line x1="${L}" y1="${yy}" x2="${W-R}" y2="${yy}" stroke="var(--line)"/><text x="${L-10}" y="${yy+4}" text-anchor="end" fill="var(--muted)" font-size="12">${fmt(v)}</text>`)}
+ threads.forEach((t,i)=>{const xx=x(i);parts.push(`<line x1="${xx}" y1="${T}" x2="${xx}" y2="${T+plotH}" stroke="var(--line)" opacity=".45"/><text x="${xx}" y="${H-28}" text-anchor="middle" fill="var(--muted)" font-size="13">${t}</text>`)});
+ parts.push(`<text x="${L+plotW/2}" y="${H-5}" text-anchor="middle" fill="var(--muted)" font-size="13">Worker threads</text>`);
+ parts.push(`<text transform="translate(18 ${T+plotH/2}) rotate(-90)" text-anchor="middle" fill="var(--muted)" font-size="13">Nanoseconds per operation</text>`);
+ allocators.forEach((name,ai)=>{const color=COLORS[ai%COLORS.length], points=[];threads.forEach((t,i)=>{const row=rows.find(r=>r.allocator===name&&r.threads===t);if(row)points.push({x:x(i),y:y(row[metric]),v:row[metric],t})});if(points.length>1)parts.push(`<polyline fill="none" stroke="${color}" stroke-width="3" points="${points.map(p=>`${p.x},${p.y}`).join(" ")}"/>`);points.forEach(p=>parts.push(`<circle cx="${p.x}" cy="${p.y}" r="5" fill="${color}"><title>${name} · ${p.t} threads: ${fmt(p.v)} ns/op</title></circle>`))});
+ svg.innerHTML=parts.join("");
+ $("legend").innerHTML=allocators.map((a,i)=>`<span><i class="dot" style="background:${COLORS[i%COLORS.length]}"></i>${a}</span>`).join("");
+ const memories=[...new Set(rows.map(r=>r.memory_gib))];
+ $("parity-warning").textContent=memories.length>1?`Memory mismatch: this selection includes ${memories.map(m=>fmt(m)+" GiB").join(" and ")}. Compare allocator performance only when the managed memory sizes match.`:"Managed memory sizes match across the selected allocator results.";
+ const ordered=rows.slice().sort((a,b)=>a.threads-b.threads||a.allocator.localeCompare(b.allocator));
+ $("table").innerHTML=ordered.map(r=>`<tr><td>${escapeHtml(r.allocator)}</td><td>${r.threads}</td><td>${r.order}</td><td>${fmt(r.memory_gib)}</td><td>${r.iterations}</td><td>${fmt(r.get_avg_median_ns)}</td><td>${fmt(r.get_avg_min_ns)}–${fmt(r.get_avg_max_ns)}</td><td>${fmt(r.put_avg_median_ns)}</td><td>${fmt(r.put_avg_min_ns)}–${fmt(r.put_avg_max_ns)}</td><td>${r.allocs_per_worker}</td></tr>`).join("");
+}
+function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]))}
+$("workload").addEventListener("change",render);$("order").addEventListener("change",render);$("metric").addEventListener("change",render);render();
+</script></body></html>'''
+    document = (
+        document.replace("INPUT_PATH", html.escape(str(input_dir.resolve())))
+        .replace("WORKLOAD_OPTIONS", workload_options)
+        .replace("ORDER_OPTIONS", order_options)
+        .replace("WARNINGS", warning_html)
+        .replace("DATA_JSON", data)
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(document, encoding="utf-8")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Create an interactive HTML report and iteration-median CSV from allocator benchmark results."
+    )
+    parser.add_argument(
+        "input",
+        nargs="?",
+        type=Path,
+        default=Path(__file__).resolve().parent / "results",
+        help="directory containing benchmark CSV files (default: this folder's results)",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=Path("allocator-benchmark-report.html"),
+        help="HTML report path (default: ./allocator-benchmark-report.html)",
+    )
+    args = parser.parse_args()
+    if not args.input.is_dir():
+        raise SystemExit(f"Input directory does not exist: {args.input}")
+    rows, warnings = read_results(args.input)
+    summary = summarize(rows)
+    csv_path = args.out.with_suffix(".summary.csv")
+    write_summary_csv(csv_path, summary)
+    write_html(args.out, summary, warnings, args.input)
+    print(f"Read {len(rows)} benchmark rows from {args.input}")
+    print(f"HTML report: {args.out}")
+    print(f"Summary CSV: {csv_path}")
+    for warning in warnings:
+        print(f"Note: {warning}")
+
+
+if __name__ == "__main__":
+    main()

@@ -14,7 +14,7 @@ pub struct Region2Mb {
 
 impl Region2Mb {
     #[allow(clippy::new_without_default)]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self { state: [const { AtomicU64::new(u64::MAX) }; 8] }
     }
 
@@ -97,7 +97,6 @@ impl Region2Mb {
                 node.store(u64::MAX, Relaxed);
             }
             
-            // summary.fetch_or(0xFF << shift, Release);
             return Order::from(0xFF);
         }
 
@@ -108,11 +107,9 @@ impl Region2Mb {
             self.state[node_idx].store(u64::MAX, Relaxed);
             for node in &self.state {
                 if node.load(Acquire) != u64::MAX {
-                    // summary.fetch_or(0xFF << shift, Release);
                     return Order::from(0x7F);
                 }
             }
-            // summary.fetch_or(0xFF << shift, Release);
             return Order::from(0xFF);
         }
 
@@ -120,9 +117,7 @@ impl Region2Mb {
         let mask = ((1u64 << (1u64 << order.as_num())) - 1) << start;
 
         let state = self.state[node_idx].fetch_or(mask, AcqRel);
-        let new_order = self.node_order(state | mask);
-        // summary.fetch_or(new_order << shift, Release);
-        new_order
+        self.node_order(state | mask)
     }
 
     #[inline(always)]
@@ -143,12 +138,14 @@ impl Region2Mb {
     #[inline(always)]
     pub fn greatest_free_order(&self) -> Order {
         let mut new_order = Order::from(0);
+        let mut full_node_count = 0;
         for node_idx in 0..8 {
             let state = self.state[node_idx].load(Acquire);
             let node_order = self.node_order(state);
+            if node_order == 0x7F { full_node_count += 1; }
             new_order |= node_order;
         }
-
+        if full_node_count == 8 { new_order = Order::from(0xFF); }
         new_order
     }
 

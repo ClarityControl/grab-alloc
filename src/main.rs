@@ -1,10 +1,11 @@
 pub mod allocator;
+pub mod benchmarks;
 
 use std::sync::atomic::{AtomicU16, AtomicU64};
 
 use allocator::hoarder::{Handle, Hoarder};
 
-use crate::allocator::{hoarder::{AllocatorConfig, HoarderMetadata, PaddedAtomicU64}, region::Region2Mb};
+use crate::{allocator::{hoarder::{AllocatorConfig, HoarderMetadata, PaddedAtomicU64}, region::Region2Mb}};
 
 fn main() {
     bench_sizes_alloc_only();
@@ -74,7 +75,8 @@ fn bench_sizes_alloc_only() {
     let hoarder: &'static Hoarder<'static> =
         Box::leak(Box::new(Hoarder::new(metadata, config)));
 
-    for size in 0..7 {
+    for size in 0..10 {
+        if (7..9).contains(&size) { continue; }
         println!("ORDER: {size}");
         hoarder.reset();
         let owned: &'static mut [u64; TOTAL_REGIONS / 64] = Box::leak(Box::new([0u64; TOTAL_REGIONS / 64]));
@@ -92,8 +94,6 @@ fn bench_sizes_alloc_only() {
 
             assert_eq!(region, i / (512 >> size));
             assert_eq!(order, size);
-
-            // println!("{} {} {}", idx.get_region_idx(), idx.get_order().as_num(), idx.get_frame_id());
         }
     }
 

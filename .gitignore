@@ -1,1 +1,5 @@
 /target
+
+/src/benchmarks/results
+/src/benchmarks/*.csv
+/src/benchmarks/*.html
