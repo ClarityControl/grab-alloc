@@ -11,7 +11,6 @@ pub struct Region2Mb {
     pub state: [AtomicU64; 8],
 }
 
-
 impl Region2Mb {
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Self {
@@ -26,8 +25,14 @@ impl Region2Mb {
             for node in self.state.iter() {
                 if node.load(Acquire) != u64::MAX { return (None, Order::from(0x3F)); }
             }
-            for node in self.state.iter() {
-                node.store(0, Relaxed);
+
+            for (i, node) in self.state.iter().enumerate() {
+                if node.compare_exchange(u64::MAX, 0, AcqRel, Relaxed).is_err() {
+                    for node in &self.state[0..i] {
+                        node.store(u64::MAX, Release);
+                    }
+                    return (None, Order::from(0));
+                }
             }   
 
             let mut alloc_id = AllocationId::new();
@@ -48,37 +53,50 @@ impl Region2Mb {
 
     #[inline(always)]
     fn alloc_in_256kb(&self, order: Order, node_idx: usize) -> (Option<AllocationId>, Order) {
-        let mut res = self.state[node_idx].load(Acquire);
-        if res == 0 { return (None, Order::from(0)); }
+        let mut prev_state = self.state[node_idx].load(Acquire);
+        if prev_state == 0 { return (None, Order::from(0)); }
    
         if order == 6 {
-            if res == u64::MAX {
-                self.state[node_idx].store(0, Relaxed);
+            if prev_state == u64::MAX {
+                if let Err(prev) = self.state[node_idx].compare_exchange(
+                    u64::MAX,
+                    0,
+                    AcqRel,
+                    Relaxed
+                ) {
+                    return (None, self.node_order(prev));
+                }
+                
                 let mut id = AllocationId::new();
                 id.set_frame_id(node_idx * 64);
                 id.set_order(order);
                 return (Some(id), Order::from(0));
             } else {
-                return (None, self.node_order(res));
+                return (None, self.node_order(prev_state));
             }
         }
 
-        let state_copy = res;
-        
-        // Loop to find the leftmost free block of the requested order
-        let mut shift = 1usize;
-        for i in 1..=order.as_num() {
-            res &= res >> shift;
-            shift <<= 1;
+        let order_shift = (1u64 << (1u64 << order.as_num())) - 1;
+        let mut idx;
 
-            if res == 0 { return (None, Order::from(((1 << i) - 1) as u8)); }
+        loop {
+            let mut shift = 1usize;
+            let mut res = prev_state;
+            for _ in 1..=order.as_num() {
+                res &= res >> shift;
+                shift <<= 1;
+
+                if res == 0 { return (None, Order::from(shift as u8 - 1)); }
+            }
+
+            idx = res.trailing_zeros() as usize;
+
+            let mask = order_shift << idx;
+            prev_state = self.state[node_idx].fetch_and(!mask, AcqRel);
+            if prev_state & mask == mask { break; }
+
+            self.state[node_idx].fetch_or(prev_state & mask, AcqRel);
         }
-
-        let idx = res.trailing_zeros() as usize;
-        if idx == 64 { return (None, self.node_order(state_copy)); }
-
-        let mask = ((1u64 << (1u64 << order.as_num())) - 1) << idx;
-        self.state[node_idx].fetch_and(!mask, Relaxed);
 
         // Encode the order in the idx and return
         let frame_idx = idx + node_idx * 64;
@@ -94,7 +112,7 @@ impl Region2Mb {
         let order = id.get_order();
         if order == 9 {
             for node in &self.state {
-                node.store(u64::MAX, Relaxed);
+                node.store(u64::MAX, Release);
             }
             
             return Order::from(0xFF);
@@ -104,7 +122,7 @@ impl Region2Mb {
         let node_idx = frame_id / 64;
 
         if order == 6 {
-            self.state[node_idx].store(u64::MAX, Relaxed);
+            self.state[node_idx].store(u64::MAX, Release);
             for node in &self.state {
                 if node.load(Acquire) != u64::MAX {
                     return Order::from(0x7F);
@@ -121,7 +139,7 @@ impl Region2Mb {
     }
 
     #[inline(always)]
-    fn node_order(&self, mut state: u64) -> Order {
+    fn node_order(&self, mut state: u64) -> Order{
         if state == 0 { return Order::from(0); }
         let mut shift = 1u64;
 
@@ -129,7 +147,7 @@ impl Region2Mb {
             state &= state >> shift;
             shift <<= 1;
 
-            if state == 0 { return Order::translate(shift as usize - 1); }
+            if state == 0 { return Order::from(shift as u8 - 1); }
         }
 
         Order::from(0x7F)

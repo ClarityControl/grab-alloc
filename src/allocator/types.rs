@@ -11,7 +11,7 @@ pub struct AllocationId(usize);
 impl Order {
     #[inline(always)]
     pub fn translate(order: usize) -> Self {
-        Self((1 << order.min(7)) as u8 - 1)
+        Self(((1u64 << order.min(8)) - 1) as u8)
     }
 
     #[inline(always)]

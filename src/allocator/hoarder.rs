@@ -73,7 +73,7 @@ impl<'a> Hoarder<'a> {
         let end = start + min_regions;
 
         for i in start..end {
-            self.free_region_map.alloc_tree(i);
+            self.free_region_map.alloc_region(i);
             self.summary.alloc_region(i);
             self.owner[i].store(core_id as u16, Relaxed);
             owned[i / 64] |= 1 << (i % 64);
@@ -99,8 +99,10 @@ impl<'a> Hoarder<'a> {
     }
 
     #[inline(always)]
-    pub fn free_region(&self, idx: usize) {
-        self.owner[idx].store(u16::MAX, Relaxed);
+    pub fn free_region(&self, region_idx: usize, owned: &mut PerHandleOwnership) {
+        owned[region_idx / 64] &= !(1 << (region_idx % 64));
+        self.free_region_map.free_region(region_idx);
+        self.owner[region_idx].store(u16::MAX, Relaxed);
     }
 
     #[inline(always)]
@@ -127,8 +129,11 @@ impl<'a> Hoarder<'a> {
         let summary1_idx = (summary0_block % 8) * 8;
         let summary1_mask = order << summary1_idx;
 
-        self.summary.summary0[summary0_block].0.fetch_or(summary0_mask, Release);
-        self.summary.summary1[summary1_block].0.fetch_or(summary1_mask, Release);
+        let current = self.summary.summary0[summary0_block].0.load(Acquire);
+        if current & (0xFFu64 << summary0_idx) < summary0_mask {
+            self.summary.summary0[summary0_block].0.fetch_or(summary0_mask, Release);
+            self.summary.summary1[summary1_block].0.fetch_or(summary1_mask, Release);
+        }
     }
 
     #[inline(always)]
@@ -148,7 +153,7 @@ impl<'a> Hoarder<'a> {
         
         // Iterate from the starting summary1 block to the end
         while summary1_start < summary1_end {
-            // Only proceed if any tree in this blockis owned.
+            // Only proceed if any region in this blockis owned.
             if owned[summary1_start] != 0 {
                 let mut summary1_block = self.summary.load_summary1(summary1_start, mask);
 
@@ -169,7 +174,7 @@ impl<'a> Hoarder<'a> {
                         let new_order_mask = !byte_lane_mask(lane) | place_lane_bits(new_order.raw(), lane);
                         self.summary.summary1[summary1_start].0.fetch_and(new_order_mask, AcqRel);
                         
-                        let summary0_block = self.summary.load_summary0(summary0_block_idx, summary0_mask);
+                        let summary0_block = self.summary.load_summary0(summary0_block_idx, usize::MAX);
 
                         self.reconcile_summary1(
                             summary1_start,
@@ -199,20 +204,19 @@ impl<'a> Hoarder<'a> {
         summary0_block_idx: usize,
         mut summary0_block: usize
     ) -> (Option<AllocationId>, Order) {        
-        // The maximum order tracked across different trees in the summary0 block.
+        // The maximum order tracked across different regions in the summary0 block.
         let mut new_order = Order::from(0);
-
         while summary0_block != 0 {
             // Calculate the lane and idx of each region in the block.
             let region_lane = (summary0_block.trailing_zeros() / 8) as usize;
             let region_idx = summary0_block_idx * 8 + region_lane;
             
-            // Allocate only if the tree is owned by the calling core.
+            // Allocate only if the region is owned by the calling core.
             if self.owner[region_idx].load(Relaxed) == core_id as u16 {
                 let (alloc_idx, mut ord) = 
                     self.regions[region_idx].alloc(order);
 
-                // If allocation was successful, add the tree id and return.
+                // If allocation was successful, add the region id and return.
                 if let Some(mut alloc_idx) = alloc_idx {
                     alloc_idx.set_region_id(region_idx);
                     return (Some(alloc_idx), Order::from(0));
@@ -309,7 +313,7 @@ impl Handle {
         self.allocator.try_alloc(idx, order)
     }
 
-    pub fn free(&self, idx: AllocationId) {
+    pub fn free(&mut self, idx: AllocationId) {
         self.allocator.free(idx);
     }
 }
@@ -418,17 +422,17 @@ impl<'a> FreeRegionMap<'a> {
     }
 
     #[inline(always)]
-    pub fn free_tree(&self, tree_idx: usize) {
-        let level0_bit_idx = tree_idx % 64;
-        let level0_idx = tree_idx / 64;
+    pub fn free_region(&self, region_idx: usize) {
+        let level0_bit_idx = region_idx % 64;
+        let level0_idx = region_idx / 64;
 
         self.level0[level0_idx].fetch_or(1 << level0_bit_idx, Release);
     }
 
     #[inline(always)]
-    pub fn alloc_tree(&self, tree_idx: usize) {
-        let level0_bit_idx = tree_idx % 64;
-        let level0_idx = tree_idx / 64;
+    pub fn alloc_region(&self, region_idx: usize) {
+        let level0_bit_idx = region_idx % 64;
+        let level0_idx = region_idx / 64;
 
         self.level0[level0_idx].fetch_and(!(1 << level0_bit_idx), Release);
     }
