@@ -54,8 +54,7 @@ impl Region2Mb {
     #[inline(always)]
     fn alloc_in_256kb(&self, order: Order, node_idx: usize) -> (Option<AllocationId>, Order) {
         let mut prev_state = self.state[node_idx].load(Acquire);
-        if prev_state == 0 { return (None, Order::from(0)); }
-   
+
         if order == 6 {
             if prev_state == u64::MAX {
                 if let Err(prev) = self.state[node_idx].compare_exchange(
@@ -80,6 +79,7 @@ impl Region2Mb {
         let mut idx;
 
         loop {
+            if prev_state == 0 { return (None, Order::from(0)); }
             let mut shift = 1usize;
             let mut res = prev_state;
             for _ in 1..=order.as_num() {
@@ -135,18 +135,17 @@ impl Region2Mb {
         let mask = ((1u64 << (1u64 << order.as_num())) - 1) << start;
 
         let state = self.state[node_idx].fetch_or(mask, AcqRel);
-        let new_order = self.node_order(state | mask);
 
-        if new_order.as_num() == 6 {
+        if (state | mask) == u64::MAX {
             for node in &self.state {
                 if node.load(Acquire) != u64::MAX {
-                    return new_order;
+                    return Order::from(0x7F);
                 }
             }
             return Order::from(0xFF);
         }
 
-        new_order
+        self.node_order(state | mask)
     }
 
     #[inline(always)]
@@ -171,7 +170,7 @@ impl Region2Mb {
         for node_idx in 0..8 {
             let state = self.state[node_idx].load(Acquire);
             let node_order = self.node_order(state);
-            if node_order == 0x7F { full_node_count += 1; }
+            if node_order.raw() == 0x7F { full_node_count += 1; }
             new_order |= node_order;
         }
         if full_node_count == 8 { new_order = Order::from(0xFF); }
