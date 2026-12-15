@@ -135,7 +135,18 @@ impl Region2Mb {
         let mask = ((1u64 << (1u64 << order.as_num())) - 1) << start;
 
         let state = self.state[node_idx].fetch_or(mask, AcqRel);
-        self.node_order(state | mask)
+        let new_order = self.node_order(state | mask);
+
+        if new_order.as_num() == 6 {
+            for node in &self.state {
+                if node.load(Acquire) != u64::MAX {
+                    return new_order;
+                }
+            }
+            return Order::from(0xFF);
+        }
+
+        new_order
     }
 
     #[inline(always)]

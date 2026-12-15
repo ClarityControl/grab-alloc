@@ -137,10 +137,17 @@ impl<'a> Hoarder<'a> {
     }
 
     #[inline(always)]
-    pub fn alloc(&self, order: Order, core_id: usize, owned: &PerHandleOwnership) -> Option<AllocationId> {
+    pub fn alloc(&self, order: Order, core_id: usize, owned: &PerHandleOwnership, is_stealing: bool) -> Option<AllocationId> {
         // Load counter and range
-        let start = self.range[core_id][0].load(Relaxed) as usize;
-        let end = self.range[core_id][1].load(Relaxed) as usize;
+        let start;
+        let end;
+        if !is_stealing {
+            start = self.range[core_id][0].load(Relaxed) as usize;
+            end = self.range[core_id][1].load(Relaxed) as usize;
+        } else {
+            start = 0;
+            end = self.owner.len();
+        } 
 
         // Mask to use in this search
         let mask = (SEARCH_MASK << order.as_num().min(7)) as usize;
@@ -153,8 +160,8 @@ impl<'a> Hoarder<'a> {
         
         // Iterate from the starting summary1 block to the end
         while summary1_start < summary1_end {
-            // Only proceed if any region in this blockis owned.
-            if owned[summary1_start] != 0 {
+            // Only proceed if any region in this block is owned.
+            if owned[summary1_start] != 0 || is_stealing {
                 let mut summary1_block = self.summary.load_summary1(summary1_start, mask);
 
                 while summary1_block != 0 {
@@ -165,9 +172,9 @@ impl<'a> Hoarder<'a> {
 
                     let summary0_block = self.summary.load_summary0(summary0_block_idx, summary0_mask);
 
-                    if (owned[summary1_start] & byte_lane_mask(lane)) != 0 {
+                    if (owned[summary1_start] & byte_lane_mask(lane)) != 0 || is_stealing {
                         let (alloc_idx, new_order) = 
-                            self.scan_summary0_block(core_id, order, summary0_block_idx, summary0_block);
+                            self.scan_summary0_block(core_id, order, summary0_block_idx, summary0_block, is_stealing);
 
                         if alloc_idx.is_some() { return alloc_idx; }
 
@@ -202,7 +209,8 @@ impl<'a> Hoarder<'a> {
         core_id: usize,
         order: Order,
         summary0_block_idx: usize,
-        mut summary0_block: usize
+        mut summary0_block: usize,
+        is_stealing: bool
     ) -> (Option<AllocationId>, Order) {        
         // The maximum order tracked across different regions in the summary0 block.
         let mut new_order = Order::from(0);
@@ -212,7 +220,7 @@ impl<'a> Hoarder<'a> {
             let region_idx = summary0_block_idx * 8 + region_lane;
             
             // Allocate only if the region is owned by the calling core.
-            if self.owner[region_idx].load(Relaxed) == core_id as u16 {
+            if self.owner[region_idx].load(Relaxed) == core_id as u16 || is_stealing {
                 let (alloc_idx, mut ord) = 
                     self.regions[region_idx].alloc(order);
 
@@ -304,13 +312,18 @@ impl Handle {
 
     pub fn alloc(&mut self, order_raw: usize) -> Option<AllocationId> {
         let order = Order::translate(order_raw);
-        if let Some(alloc_idx) = self.allocator.alloc(order, self.core_id, &self.owned) {
+        if let Some(alloc_idx) = self.allocator.alloc(order, self.core_id, &self.owned, false) {
             return Some(alloc_idx);
         }
 
-        let idx = self.allocator.alloc_region(self.core_id)?;
-        self.owned[idx / 64] |= 1 << (idx % 64);
-        self.allocator.try_alloc(idx, order)
+        if let Some(idx) = self.allocator.alloc_region(self.core_id) {
+            self.owned[idx / 64] |= 1 << (idx % 64);
+            if let Some(alloc_idx) = self.allocator.try_alloc(idx, order) {
+                return Some(alloc_idx);
+            }
+        }
+
+        self.allocator.alloc(order, self.core_id, &self.owned, true)
     }
 
     pub fn free(&mut self, idx: AllocationId) {
