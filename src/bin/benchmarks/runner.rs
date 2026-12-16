@@ -25,7 +25,8 @@ const MIN_REGIONS_HELD: usize = 8;
 const RESERVED_SPACE_PER_CORE: usize = TOTAL_REGIONS / CPU_COUNT;
 const MAX_SUPPORTED_ORDER: usize = 9;
 
-
+static REGIONS: [Region2Mb; TOTAL_REGIONS] =
+    [ const { Region2Mb::new() }; TOTAL_REGIONS ];
 static SUMMARY0: [PaddedAtomicU64; TOTAL_REGIONS / 8] =
     [const { PaddedAtomicU64(AtomicU64::new(u64::MAX)) }; TOTAL_REGIONS / 8];
 static SUMMARY1: [PaddedAtomicU64; TOTAL_REGIONS / 64] =
@@ -41,12 +42,8 @@ static ALLOC: OnceLock<Hoarder<'static>> = OnceLock::new();
 
 fn allocator() -> &'static Hoarder<'static> {
     ALLOC.get_or_init(|| {
-        let regions: &'static mut [Region2Mb; TOTAL_REGIONS] =
-            Box::leak(Box::new(
-                core::array::from_fn(|_| Region2Mb::new())
-            ));
         let metadata = HoarderMetadata {
-            regions: &mut regions[..],
+            regions: &REGIONS[..],
             summary0: &SUMMARY0[..],
             summary1: &SUMMARY1[..],
             level0: &LEVEL0[..],

@@ -51,7 +51,7 @@ pub struct AllocatorConfig {
 /// | `owner`      | [`AtomicU64`]       | `TOTAL_REGIONS`      |
 /// | `range`      | [[`AtomicU64`]; 2]  | `CPU_COUNT`          |
 pub struct HoarderMetadata<'a> {
-    pub regions: &'a mut [Region2Mb],
+    pub regions: &'a [Region2Mb],
 
     pub summary0: &'a [PaddedAtomicU64],
     pub summary1: &'a [PaddedAtomicU64],
@@ -65,7 +65,7 @@ pub struct HoarderMetadata<'a> {
 /// The main allocator.
 pub struct Hoarder<'a> {
     /// An array of the regions, representing the actual memory itself.
-    regions: &'a mut [Region2Mb],
+    regions: &'a [Region2Mb],
     free_region_map: FreeRegionMap<'a>,
     owner: &'a [AtomicU16],
     range: &'a [[AtomicU64; 2]],
