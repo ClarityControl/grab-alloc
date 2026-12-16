@@ -8,18 +8,48 @@ use core::{
     },
 };
 
+/// The size of a 4 KiB page in bytes.
 pub const PAGE_SIZE_BYTES: usize = 4096;
+
+/// The number of pages that constitute a region.
 pub const REGION_SIZE_PAGES: usize = 512;
 
+/// A mask to help in searching the summary.
 const SEARCH_MASK: u64 = 0x0101_0101_0101_0101;
 
+/// Allocator configuration. Must be passed to the allocator on
+/// initialization.
 pub struct AllocatorConfig {
+    /// The total number of pages in memory.
     pub page_count: usize,
+
+    /// The total number of cores on the machine.
     pub cpu_count: usize,
+
+    /// The minimum number of regions that each [`Handle`] starts out with.
     pub min_regions_held: usize,
+
+    /// The size of the space that is initially considered reserved for a core. I
+    /// It will always try to allocate from here first.
     pub reserved_space_per_core: usize,
 }
 
+/// Metadata for the allocator. These are blocks of memory that must
+/// be created and reserved by the kernel for the allocator, and handed
+/// off appropriately.
+/// 
+/// The fields and their required sizes are listed below. Each region
+/// is of size 2 megabytes. `TOTAL_REGIONS` is the total number of regions,
+/// and `CPU_COUNT` is the number of cores.
+/// 
+/// | Name         | Type                | Size                 |
+/// |:------------:|:-------------------:|:--------------------:|
+/// | `regions`    | [`Region2Mb`]       | `TOTAL_REGIONS`      |
+/// | `summary0`   | [`PaddedAtomicU64`] | `TOTAL_REGIONS / 8`  |
+/// | `summary1`   | [`PaddedAtomicU64`] | `TOTAL_REGIONS / 64` |
+/// | `level0`     | [`AtomicU64`]       | `TOTAL_REGIONS / 64` |
+/// | `owner`      | [`AtomicU64`]       | `TOTAL_REGIONS`      |
+/// | `range`      | [[`AtomicU64`]; 2]  | `CPU_COUNT`          |
 pub struct HoarderMetadata<'a> {
     pub regions: &'a mut [Region2Mb],
 
@@ -32,7 +62,9 @@ pub struct HoarderMetadata<'a> {
     pub range: &'a [[AtomicU64; 2]]
 }
 
+/// The main allocator.
 pub struct Hoarder<'a> {
+    /// An array of the regions, representing the actual memory itself.
     regions: &'a mut [Region2Mb],
     free_region_map: FreeRegionMap<'a>,
     owner: &'a [AtomicU16],
@@ -74,7 +106,6 @@ impl<'a> Hoarder<'a> {
 
         for i in start..end {
             self.free_region_map.alloc_region(i);
-            self.summary.alloc_region(i);
             self.owner[i].store(core_id as u16, Relaxed);
             owned[i / 64] |= 1 << (i % 64);
         }
@@ -141,6 +172,7 @@ impl<'a> Hoarder<'a> {
         // Load counter and range
         let start;
         let end;
+
         if !is_stealing {
             start = self.range[core_id][0].load(Relaxed) as usize;
             end = self.range[core_id][1].load(Relaxed) as usize;
@@ -297,25 +329,39 @@ impl<'a> Hoarder<'a> {
 
 type PerHandleOwnership = &'static mut [u64];
 
+/// A per-cpu handle for the allocator.
 pub struct Handle {
+    /// The ID of the core owned by this handle.
     pub core_id: usize,
+
+    /// A bitmap of the owned regions.
     owned: PerHandleOwnership,
+
+    /// A reference to the actual allocator.
     allocator: &'static Hoarder<'static>,    
 }
 
 impl Handle {
+    /// Returns a new instantiated handle. This must only be called once per core, during
+    /// initialization.
     #[allow(clippy::new_without_default)]
     pub fn new(core_id: usize, mut owned: PerHandleOwnership, allocator: &'static Hoarder<'static>) -> Self {
         allocator.init_core_regions(core_id, &mut owned);
         Self { core_id, owned, allocator }
     }
 
+    /// Allocate memory of order `order_raw`, where `order_raw` is between 0 to 9,
+    /// (both inclusive).
+    /// 
+    /// Note that orders 7 and 8 will return entire order 9 allocations only.
     pub fn alloc(&mut self, order_raw: usize) -> Option<AllocationId> {
+        // Encode order and attempt to allocate.
         let order = Order::translate(order_raw);
         if let Some(alloc_idx) = self.allocator.alloc(order, self.core_id, &self.owned, false) {
             return Some(alloc_idx);
         }
 
+        // If allocation fails, try to own a region and allocate from there.
         if let Some(idx) = self.allocator.alloc_region(self.core_id) {
             self.owned[idx / 64] |= 1 << (idx % 64);
             if let Some(alloc_idx) = self.allocator.try_alloc(idx, order) {
@@ -323,9 +369,11 @@ impl Handle {
             }
         }
 
+        // Steal from an unowned region as a last resort.
         self.allocator.alloc(order, self.core_id, &self.owned, true)
     }
 
+    /// Free an allocation.
     pub fn free(&mut self, idx: AllocationId) {
         self.allocator.free(idx);
     }
@@ -333,6 +381,22 @@ impl Handle {
 
 #[repr(C, align(64))]
 pub struct PaddedAtomicU64(pub AtomicU64);
+
+/// A summary of the memory region to aid in searching.
+/// 
+/// `AvailabilitySummary` is divided into two levels: `summary0` and `summary1`.
+/// Both are arrays consisting of [`PaddedAtomicU64`]. The summary distribution
+/// is as follows:
+/// - Each byte in `summary0` represents order availability in accordance with [`Order`].
+///   Therefore, `summary0` represents represents order availability in 8 regions at once.
+/// - Each byte in `summary1` represents max order availability in a `summary0` level. Therefore,
+///   `summary1` holds the summary of 8 `summary0` words, or 64 regions at once.
+/// 
+/// # Initialization
+/// If there are exactly `TOTAL_REGIONS` regions:
+/// - `summary0` must have a length of exactly `TOTAL_REGIONS / 8`
+/// - `summary1` must have a length of exactly `TOTAL_REGIONS / 64`
+/// - All bits in `summary0` and `summary1` must be set
 #[repr(C, align(64))]
 pub struct AvailabilitySummary<'a> {
     pub summary0: &'a [PaddedAtomicU64],
@@ -345,38 +409,20 @@ impl<'a> AvailabilitySummary<'a> {
     pub const fn new(summary0: &'a [PaddedAtomicU64], summary1: &'a [PaddedAtomicU64]) -> Self {
         Self { summary0, summary1 }
     }
-    
-    #[inline(always)]
-    pub fn alloc_region(&self, idx: usize) {
-        let summary0_block = idx / 8;
-        let summary0_idx = (idx % 8) * 8;
 
-        let summary1_block = idx / 64;
-        let summary1_idx = (summary0_block % 8) * 8;
-
-        self.summary0[summary0_block].0.fetch_or(0xFF << summary0_idx, Relaxed);
-        self.summary1[summary1_block].0.fetch_or(0xFF << summary1_idx, Relaxed);
-    }
-
-    #[inline(always)]
-    pub fn free_region(&self, idx: usize) {
-        let summary0_block = idx / 8;
-        let summary0_idx = (idx % 8) * 8;
-
-        let summary0_mask = !(0xFF << summary0_idx);
-        self.summary0[summary0_block].0.fetch_and(summary0_mask, Relaxed);
-    }
-
+    /// Load the word at index `idx` in summary1, ANDed with `mask`.
     #[inline(always)]
     pub fn load_summary1(&self, idx: usize, mask: usize) -> usize {
         (self.summary1[idx].0.load(Relaxed) as usize) & mask
     }
 
+    /// Load the word at index `idx` in summary0, ANDed with `mask`.
     #[inline(always)]
     pub fn load_summary0(&self, idx: usize, mask: usize) -> usize {
         (self.summary0[idx].0.load(Relaxed) as usize) & mask
     }
 
+    /// Reset all words in `summary0` and `summary1` to show all orders available.
     #[cold]
     pub fn reset(&self) {
         for word in self.summary0 {
@@ -389,6 +435,7 @@ impl<'a> AvailabilitySummary<'a> {
     } 
 }
 
+/// A bitmap that tracks free regions in memory.
 #[repr(C, align(64))]
 pub struct FreeRegionMap<'a> {
     pub level0: &'a [AtomicU64],
@@ -458,11 +505,14 @@ impl<'a> FreeRegionMap<'a> {
     }
 }   
 
+/// A helper to get a mask for all bytes in the lane `lane`, ranging from [0..8).
 #[inline(always)]
 fn byte_lane_mask(lane: usize) -> u64 {
-    0xFF << (lane * 8)
+    0xFFu64 << (lane * 8)
 }
 
+/// A helper to place 8 bits in the lane `lane`, ranging from [0..8). The remaining
+/// bits in the returned `u64` are 0.
 #[inline(always)]
 fn place_lane_bits(val: u8, lane: usize) -> u64 {
     (val as u64) << (lane * 8)

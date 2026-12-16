@@ -1,31 +1,66 @@
+//! types.rs
+//! 
+//! This module defines and implements the internal types
+//! used by this allocator.
+
 use core::ops::BitOrAssign;
 
+/// The order of an allocation.
+/// 
+/// Numerically, order ranges from 0-9, where order 0 represents an
+/// allocation of size 4 KiB, order 1 represents 8 KiB, all the way
+/// to order 9 representing 2 MiB.
+/// 
+/// Internally, the order is represented as a `u8`. Each bit in the `u8`
+/// represents availability of the order at that bit. So, bit 0 represents
+/// availability of order 0, bit 1 represents availability of order 1, and so on.
+/// 
+/// This continues naturally till bit 6. However, bit 7 represents availability of
+/// order 9. This representation was chosen because allocations of order 7 and 8
+/// are considered extremely rare, besides, there is no natural way to fit 10 bits
+/// in a single word without wasting bits and slowing down searches.
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct Order(u8);
 
+
+/// The ID of an allocation.
+/// 
+/// `AllocationID` is divided into three parts that together give the full
+/// information about an allocation.
+/// 
+/// - Bits 0-8 identify the frame ID in a region from which the allocation starts.
+/// - Bits 9-16 identify the order of the allocation.
+/// - Bits greater than 16 identify the [region](crate::allocator::region::Region2Mb)
+///   that the allocation originates from.
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct AllocationId(usize);
 
 impl Order {
+    /// Translate a numeric order to [`Order`]. Note that the numeric
+    /// order must be between 0-9.
     #[inline(always)]
     pub fn translate(order: usize) -> Self {
         Self(((1u64 << order.min(8)) - 1) as u8)
     }
 
+    /// Get the order as raw bits.
     #[inline(always)]
     pub fn raw(&self) -> u8 { self.0 }
 
+    /// Get the order as a number. Note that this will either return
+    /// a number between 0-6 or 9, in accordance with the internal
+    /// representation of order.
     #[inline(always)]
     pub fn as_num(&self) -> usize {
         if self.0 == 0xFF { return 9; }
         self.0.trailing_ones() as usize
     }
 
+    /// Set the order to `val`.
     #[inline(always)]
     pub fn set_bits(&mut self, val: u8) { self.0 = val; }
-    pub fn set_numeric(&mut self, val: u8) { self.0 = (1 << val) - 1; }
 }
 
 impl From<u8> for Order {

@@ -1,10 +1,13 @@
 //! region.rs
+//! 
+//! Defines and implements [`Region2Mb`], 
 
-use core::sync::atomic::{AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use core::sync::atomic::{
+    AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed, Release}
+};
 
 use crate::allocator::types::{AllocationId, Order};
-
-pub const SEARCH_MASK: u64 = 0x0101_0101_0101_0101;
 
 #[repr(align(64))]
 pub struct Region2Mb {
