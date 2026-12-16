@@ -68,6 +68,17 @@ run_llfree() {
         -- "$@"
 }
 
+if [[ -n "$RUNNER_BIN" ]]; then
+    RUNNER_MEMORY_GIB=$("$RUNNER_BIN" --print-memory-gib)
+else
+    RUNNER_MEMORY_GIB=$(cargo bench --quiet --locked --manifest-path "$RUNNER_MANIFEST" --bench runner -- --print-memory-gib)
+fi
+
+if [[ ! "$MEMORY_GIB" =~ ^[0-9]+$ ]] || (( MEMORY_GIB != RUNNER_MEMORY_GIB )); then
+    echo "MEMORY_GIB=$MEMORY_GIB must match the Hoarder runner capacity (${RUNNER_MEMORY_GIB} GiB)" >&2
+    exit 2
+fi
+
 for bench in "${BENCHMARKS[@]}"; do
     case "$bench" in
         bulk|repeat|rand) ;;

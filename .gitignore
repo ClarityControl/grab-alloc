@@ -3,3 +3,5 @@
 /scripts/results
 /scripts/*.html
 /scripts/*.csv
+
+/.VSCode*

@@ -29,8 +29,8 @@ pub struct AllocatorConfig {
     /// The minimum number of regions that each [`Handle`] starts out with.
     pub min_regions_held: usize,
 
-    /// The size of the space that is initially considered reserved for a core. I
-    /// It will always try to allocate from here first.
+    /// The size of the space that is initially considered reserved for a core,
+    /// measured in region. A core will always try to allocate from here first.
     pub reserved_space_per_core: usize,
 }
 
@@ -48,7 +48,7 @@ pub struct AllocatorConfig {
 /// | `summary0`   | [`PaddedAtomicU64`] | `TOTAL_REGIONS / 8`  |
 /// | `summary1`   | [`PaddedAtomicU64`] | `TOTAL_REGIONS / 64` |
 /// | `level0`     | [`AtomicU64`]       | `TOTAL_REGIONS / 64` |
-/// | `owner`      | [`AtomicU64`]       | `TOTAL_REGIONS`      |
+/// | `owner`      | [`AtomicU16`]       | `TOTAL_REGIONS`      |
 /// | `range`      | [[`AtomicU64`]; 2]  | `CPU_COUNT`          |
 pub struct HoarderMetadata<'a> {
     pub regions: &'a [Region2Mb],
@@ -179,7 +179,7 @@ impl<'a> Hoarder<'a> {
         } else {
             start = 0;
             end = self.owner.len();
-        } 
+        }
 
         // Mask to use in this search
         let mask = (SEARCH_MASK << order.as_num().min(7)) as usize;
