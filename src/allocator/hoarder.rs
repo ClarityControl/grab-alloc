@@ -30,7 +30,7 @@ pub struct AllocatorConfig {
     pub min_regions_held: usize,
 
     /// The size of the space that is initially considered reserved for a core,
-    /// measured in region. A core will always try to allocate from here first.
+    /// measured in regions. A core will always try to allocate from here first.
     pub reserved_space_per_core: usize,
 }
 
@@ -388,9 +388,9 @@ pub struct PaddedAtomicU64(pub AtomicU64);
 /// Both are arrays consisting of [`PaddedAtomicU64`]. The summary distribution
 /// is as follows:
 /// - Each byte in `summary0` represents order availability in accordance with [`Order`].
-///   Therefore, `summary0` represents represents order availability in 8 regions at once.
-/// - Each byte in `summary1` represents max order availability in a `summary0` level. Therefore,
-///   `summary1` holds the summary of 8 `summary0` words, or 64 regions at once.
+///   Therefore, `summary0` represents order availability in 8 regions at once.
+/// - Each byte in `summary1` represents max order availability across a `summary0` block.
+///   Therefore, `summary1` holds the summary of 8 `summary0` words, or 64 regions at once.
 /// 
 /// # Initialization
 /// If there are exactly `TOTAL_REGIONS` regions:

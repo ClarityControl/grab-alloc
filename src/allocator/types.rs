@@ -11,17 +11,6 @@ use core::ops::BitOrAssign;
 /// allocation of size 4 KiB, order 1 represents 8 KiB, all the way
 /// to order 9 representing 2 MiB.
 /// 
-/// Internally, the order is represented as a `u8`. `Order` effectively
-/// encodes the number of contiguous frames of a numeric order into the `u8`,
-/// minus one.
-/// For example:
-/// - Order 0 has 1 frame, and is thus translated into `Order(0)`.
-/// - Order 1 has 2 frames, and is thus translated into `Order(1)`.
-/// - Order 2 has 4 frames, and is thus translated into `Order(3)`.
-/// 
-/// This continues till order 6, which is translated into `Order(63)`,
-/// or `0b11_1111`
-/// 
 /// Internally, the order is represented as a `u8`. Each bit in the `u8`
 /// represents availability of the order at that bit. So, bit 0 represents
 /// availability of order 0, bit 1 represents availability of order 1, and so on.
@@ -37,13 +26,16 @@ pub struct Order(u8);
 
 /// The ID of an allocation.
 /// 
-/// `AllocationID` is divided into three parts that together give the full
+/// `AllocationId` is divided into three parts that together give the full
 /// information about an allocation.
 /// 
 /// - Bits 0-8 identify the frame ID in a region from which the allocation starts.
 /// - Bits 9-16 identify the order of the allocation.
 /// - Bits greater than 16 identify the [region](crate::allocator::region::Region2Mb)
 ///   that the allocation originates from.
+/// 
+/// Note that all setters on `AllocationId` do not clear existing bits, as such,
+/// any field in `AllocationId` must only be set once.
 #[repr(transparent)]
 #[derive(Clone, Copy)]
 pub struct AllocationId(usize);
@@ -65,6 +57,7 @@ impl Order {
     /// representation of order.
     #[inline(always)]
     pub fn as_num(&self) -> usize {
+        debug_assert!(self.0 != 0, "Called as_num on order, but internal representation is 0!");
         if self.0 == 0xFF { return 9; }
         (self.0.trailing_ones() as usize).saturating_sub(1)
     }
@@ -83,11 +76,6 @@ impl From<u8> for Order {
 impl PartialEq for Order {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0
-    }
-}
-impl PartialEq<usize> for Order {
-    fn eq(&self, other: &usize) -> bool {
-        self.as_num() == *other
     }
 }
 
@@ -110,27 +98,6 @@ impl PartialOrd for Order {
 
     fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         self.0.partial_cmp(&other.0)
-    }
-}
-impl PartialOrd<usize> for Order {
-    fn ge(&self, other: &usize) -> bool {
-        self.as_num() >= *other
-    }
-
-    fn gt(&self, other: &usize) -> bool {
-        self.as_num() > *other
-    }
-
-    fn le(&self, other: &usize) -> bool {
-        self.as_num() <= *other
-    }
-
-    fn lt(&self, other: &usize) -> bool {
-        self.as_num() < *other
-    }
-
-    fn partial_cmp(&self, other: &usize) -> Option<core::cmp::Ordering> {
-        self.as_num().partial_cmp(other)
     }
 }
 
