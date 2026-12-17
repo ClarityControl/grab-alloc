@@ -11,8 +11,13 @@ name = "runner"
 harness = false
 path = "src/bin/benchmarks/runner.rs"
 
+[[bin]]
+name = "joint-runner"
+path = "src/bin/benchmarks/joint_runner.rs"
+
 [dependencies]
 libc = "0.2"
+llfree = { path = "../llfree-rs/core", features = ["std"] }
 
 [profile.release]
 opt-level = 3

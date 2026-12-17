@@ -7,6 +7,7 @@ OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/results}"
 MAX_THREADS="${MAX_THREADS:-16}"
 ITERATIONS="${ITERATIONS:-20}"
 ORDERS="${ORDERS:-0 1 2 3 4 5 6 9}"
+NEEDLE_ORDERS="${NEEDLE_ORDERS:-6 9}"
 
 MEMORY_GIB="${MEMORY_GIB:-8}"
 
@@ -31,11 +32,22 @@ else
     done
 fi
 read -r -a ORDER_VALUES <<< "$ORDERS"
+read -r -a NEEDLE_ORDER_VALUES <<< "$NEEDLE_ORDERS"
+if ((${#NEEDLE_ORDER_VALUES[@]} == 0)); then
+    echo "NEEDLE_ORDERS must contain 6 and/or 9" >&2
+    exit 2
+fi
+for n in "${NEEDLE_ORDER_VALUES[@]}"; do
+    if [[ "$n" != 6 && "$n" != 9 ]]; then
+        echo "NEEDLE_ORDERS only supports orders 6 and 9 (got $n)" >&2
+        exit 2
+    fi
+done
 
 if (($#)); then
     BENCHMARKS=("$@")
 else
-    BENCHMARKS=(bulk repeat rand)
+    BENCHMARKS=(bulk repeat rand claim_pressure steal_pressure fragmentation needle)
 fi
 
 mkdir -p "$OUT_DIR"
@@ -88,12 +100,25 @@ fi
 
 for bench in "${BENCHMARKS[@]}"; do
     case "$bench" in
-        bulk|repeat|rand) ;;
+        bulk|repeat|rand|claim_pressure|steal_pressure|fragmentation|needle) ;;
         *)
-            echo "Unknown workload: $bench (use bulk, repeat, rand)" >&2
+            echo "Unknown workload: $bench (use bulk, repeat, rand, claim_pressure, steal_pressure, fragmentation, needle)" >&2
             exit 2
             ;;
     esac
+
+    if [[ "$bench" == claim_pressure || "$bench" == steal_pressure || "$bench" == fragmentation || "$bench" == needle ]]; then
+        echo "== joint $bench: LLFree + GRAB (shared runner) =="
+        workload_orders="$GRAB_ORDERS"
+        if [[ "$bench" == needle ]]; then
+            workload_orders="$(IFS=,; echo "${NEEDLE_ORDER_VALUES[*]}")"
+        fi
+        (cd -- "$RUNNER_ROOT" && THREADS="$MAX_THREADS" cargo +stable run --quiet --release \
+            --locked --manifest-path "$RUNNER_MANIFEST" --bin joint-runner -- \
+            --workload "$bench" --orders "$workload_orders" --iterations "$ITERATIONS" \
+            --outfile "$OUT_DIR/joint_${bench}.csv")
+        continue
+    fi
 
     echo "== $bench: LLFree =="
 

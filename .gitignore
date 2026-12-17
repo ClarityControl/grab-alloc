@@ -3,5 +3,6 @@
 /scripts/results
 /scripts/*.html
 /scripts/*.csv
+/scripts/__pycache__
 
 /.VSCode*

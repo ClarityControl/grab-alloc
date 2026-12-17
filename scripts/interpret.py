@@ -11,7 +11,15 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
-WORKLOADS = ("bulk", "repeat", "rand")
+WORKLOADS = (
+    "bulk",
+    "repeat",
+    "rand",
+    "claim_pressure",
+    "steal_pressure",
+    "fragmentation",
+    "needle",
+)
 REQUIRED = {"alloc", "x", "order", "iteration", "memory", "get_avg", "put_avg"}
 
 
@@ -42,6 +50,10 @@ def read_results(input_dir: Path) -> tuple[list[dict], list[str]]:
                     continue
                 for line, raw in enumerate(reader, start=2):
                     try:
+                        workload = (raw.get("workload") or workload_from_name(path))
+                        if workload is None:
+                            warnings.append(f"Skipped {path}:{line}: workload is missing")
+                            continue
                         rows.append(
                             {
                                 "workload": workload,
@@ -58,6 +70,8 @@ def read_results(input_dir: Path) -> tuple[list[dict], list[str]]:
                                 "put_max": float(raw.get("put_max") or "nan"),
                                 "total_ms": float(raw.get("total") or "nan"),
                                 "allocs_per_worker": int(raw.get("allocs") or 0),
+                                "failed_allocs": int(raw.get("failed") or 0),
+                                "live_bytes": int(raw.get("live_bytes") or 0),
                                 "source": path.name,
                             }
                         )
@@ -94,6 +108,8 @@ def summarize(rows: list[dict]) -> list[dict]:
                 "put_avg_min_ns": min(r["put_avg"] for r in samples),
                 "put_avg_max_ns": max(r["put_avg"] for r in samples),
                 "allocs_per_worker": samples[0]["allocs_per_worker"],
+                "failed_allocs": int(statistics.median(r["failed_allocs"] for r in samples)),
+                "live_bytes": int(statistics.median(r["live_bytes"] for r in samples)),
                 "source_files": ";".join(sorted({r["source"] for r in samples})),
             }
         )
@@ -135,9 +151,9 @@ body{margin:0;background:var(--bg);color:var(--ink)}main{max-width:1200px;margin
 </style></head><body><main>
 <h1>Allocator benchmark report</h1><div class="sub">Input: INPUT_PATH · generated from benchmark CSV files</div>
 <p class="note">Points show the median of <code>get_avg</code>/<code>put_avg</code> across measured iterations (nanoseconds per operation). Table ranges show the low-to-high iteration averages. Source CSV min/max columns are worker timing bounds within a run; neither range is a confidence interval.</p>
-<div class="controls"><label>Workload<select id="workload">WORKLOAD_OPTIONS</select></label><label>Allocation order<select id="order">ORDER_OPTIONS</select></label><label>Metric<select id="metric"><option value="get_avg_median_ns">Allocation latency (get)</option><option value="put_avg_median_ns">Free latency (put)</option></select></label></div>
+<div class="controls"><label>Workload<select id="workload">WORKLOAD_OPTIONS</select></label><label>Allocation order<select id="order">ORDER_OPTIONS</select></label><label>Metric<select id="metric"><option value="get_avg_median_ns">Get latency</option><option value="put_avg_median_ns">Put latency</option></select></label></div>
 <section class="card"><h2 id="chart-title"></h2><svg id="chart" viewBox="0 0 900 430" role="img" aria-label="Latency by thread count"></svg><div id="legend" class="legend"></div></section>
-<section class="card"><h2>Selected case summary</h2><p id="parity-warning" class="note"></p><div class="table-wrap"><table><thead><tr><th>Allocator</th><th>Threads</th><th>Order</th><th>Memory (GiB)</th><th>Iterations</th><th>Get median (ns/op)</th><th>Get run range</th><th>Put median (ns/op)</th><th>Put run range</th><th>Allocs/worker</th></tr></thead><tbody id="table"></tbody></table></div></section>
+<section class="card"><h2>Selected case summary</h2><p id="parity-warning" class="note"></p><div class="table-wrap"><table><thead><tr><th>Allocator</th><th>Threads</th><th>Order</th><th>Memory (GiB)</th><th>Iterations</th><th>Get median (ns/op)</th><th>Get run range</th><th>Put median (ns/op)</th><th>Put run range</th><th>Successful allocs</th><th>Failed allocs</th><th>Live bytes</th></tr></thead><tbody id="table"></tbody></table></div></section>
 WARNINGS
 <p class="sub">Summary values are medians over the rows found for each workload, allocator, thread count, and order. Run more iterations for a more stable comparison.</p>
 </main><script>
@@ -164,9 +180,11 @@ function render(){
  svg.innerHTML=parts.join("");
  $("legend").innerHTML=allocators.map((a,i)=>`<span><i class="dot" style="background:${COLORS[i%COLORS.length]}"></i>${a}</span>`).join("");
  const memories=[...new Set(rows.map(r=>r.memory_gib))];
- $("parity-warning").textContent=memories.length>1?`Memory mismatch: this selection includes ${memories.map(m=>fmt(m)+" GiB").join(" and ")}. Compare allocator performance only when the managed memory sizes match.`:"Managed memory sizes match across the selected allocator results.";
+ const parity=memories.length>1?`Memory mismatch: ${memories.map(m=>fmt(m)+" GiB").join(" and ")}.`:"Managed memory sizes match across the selected allocator results.";
+ const meaning={claim_pressure:"Workers allocate 90% of capacity; active workers are capped at 8 so each exceeds its 512 MiB reserved range and claims additional regions. This case uses the selected allocation order.",steal_pressure:"The setup fills every region, leaves one free allocation of the selected order per region, then times a second worker allocating those blocks through the steal fallback.",fragmentation:"The setup frees alternating runs shorter than the selected allocation order, then probes that order. Order 0 is a control: free pages remain allocatable; orders 1–6 and 9 should fail probes despite free space. Get latency is averaged across all 4096 probes, so these rows measure repeated unsuccessful-search cost. For order 9, setup and probes use LLFree's huge-frame class.",needle:"The setup fills memory using the target LLFree class, leaves every sixteenth aligned block fully free, and frees only half of every other block. Successful allocations must come from those needles. Failed allocs counts needles missed; get is average successful probe latency, and put is average latency for 256 probes after exhaustion. This workload supports orders 6 and 9 and uses one worker."};
+ $("parity-warning").textContent=`${parity} ${meaning[workload]||""}`;
  const ordered=rows.slice().sort((a,b)=>a.threads-b.threads||a.allocator.localeCompare(b.allocator));
- $("table").innerHTML=ordered.map(r=>`<tr><td>${escapeHtml(r.allocator)}</td><td>${r.threads}</td><td>${r.order}</td><td>${fmt(r.memory_gib)}</td><td>${r.iterations}</td><td>${fmt(r.get_avg_median_ns)}</td><td>${fmt(r.get_avg_min_ns)}–${fmt(r.get_avg_max_ns)}</td><td>${fmt(r.put_avg_median_ns)}</td><td>${fmt(r.put_avg_min_ns)}–${fmt(r.put_avg_max_ns)}</td><td>${r.allocs_per_worker}</td></tr>`).join("");
+ $("table").innerHTML=ordered.map(r=>`<tr><td>${escapeHtml(r.allocator)}</td><td>${r.threads}</td><td>${r.order}</td><td>${fmt(r.memory_gib)}</td><td>${r.iterations}</td><td>${fmt(r.get_avg_median_ns)}</td><td>${fmt(r.get_avg_min_ns)}–${fmt(r.get_avg_max_ns)}</td><td>${fmt(r.put_avg_median_ns)}</td><td>${fmt(r.put_avg_min_ns)}–${fmt(r.put_avg_max_ns)}</td><td>${r.allocs_per_worker}</td><td>${r.failed_allocs}</td><td>${fmt(r.live_bytes)}</td></tr>`).join("");
 }
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]))}
 $("workload").addEventListener("change",render);$("order").addEventListener("change",render);$("metric").addEventListener("change",render);render();
