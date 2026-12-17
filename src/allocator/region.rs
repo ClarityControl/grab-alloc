@@ -35,9 +35,9 @@ impl Region2Mb {
     /// The [`AllocationId`] is wrapped in an [`Option`], with [`None`] indicating
     /// failure due to unavailability of the desired order.
     /// 
-    /// A non-zero [`Order`] return value also indicates that the allocation was
-    /// unsucessful, and represents the actual maximum available order in the
-    /// region. This is used for updating the summary.
+    /// A valid returned [`AllocationId`] indicates that the allocation was successful,
+    /// and the returned order can be ignored. Else, the returned order represents 
+    /// the actual maximum available order in this region.
     #[inline(always)]
     pub fn alloc(&self, order: Order) -> (Option<AllocationId>, Order) {
         if order.as_num() > 6 {
@@ -86,9 +86,9 @@ impl Region2Mb {
     /// The [`AllocationId`] is wrapped in an [`Option`], with [`None`] indicating
     /// failure due to unavailability of the desired order.
     /// 
-    /// A non-zero [`Order`] return value also indicates that the allocation was
-    /// unsucessful, and represents the actual maximum available order in the
-    /// region. This is used for updating the summary.
+    /// A valid returned [`AllocationId`] indicates that the allocation was successful,
+    /// and the returned order can be ignored. Else, the returned order represents 
+    /// the actual maximum available order in this region.
     #[inline(always)]
     fn alloc_in_256kb(&self, order: Order, node_idx: usize) -> (Option<AllocationId>, Order) {
         let mut prev_state = self.state[node_idx].load(Acquire);
