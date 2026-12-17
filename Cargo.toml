@@ -1,10 +1,10 @@
 [package]
-name = "hoarder"
+name = "grab_alloc"
 version = "0.1.0"
 edition = "2024"
 
 [lib]
-name = "hoarder"
+name = "grab_alloc"
 
 [[bench]]
 name = "runner"
@@ -13,10 +13,6 @@ path = "src/bin/benchmarks/runner.rs"
 
 [dependencies]
 libc = "0.2"
-
-[features]
-default = ["forest"]
-forest = []
 
 [profile.release]
 opt-level = 3

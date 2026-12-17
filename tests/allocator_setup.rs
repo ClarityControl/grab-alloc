@@ -1,12 +1,12 @@
-use hoarder::allocator::{
-    hoarder::{AllocatorConfig, Hoarder, HoarderMetadata, Handle, PaddedAtomicU64},
+use grab_alloc::core::{
+    allocator::{GrabConfig, GrabAlloc, GrabMetadata, Handle, PaddedAtomicU64},
     region::Region2Mb,
 };
 
 use core::sync::atomic::{AtomicU64, AtomicU16};
 
 pub struct TestAllocator {
-    pub allocator: &'static Hoarder<'static>,
+    pub allocator: &'static GrabAlloc<'static>,
     num_regions: usize,
     cpu_count: usize,
 }
@@ -57,7 +57,7 @@ impl TestAllocator {
                 .into_boxed_slice(),
         );
 
-        let metadata = HoarderMetadata {
+        let metadata = GrabMetadata {
             regions,
             summary0,
             summary1,
@@ -66,15 +66,15 @@ impl TestAllocator {
             range,
         };
 
-        let config = AllocatorConfig {
+        let config = GrabConfig {
             page_count: mem_size_bytes / FRAME_SIZE_BYTES,
             cpu_count,
             min_regions_held,
             reserved_space_per_core,
         };
 
-        let allocator: &'static Hoarder<'static> =
-            Box::leak(Box::new(Hoarder::new(metadata, config)));
+        let allocator: &'static GrabAlloc<'static> =
+            Box::leak(Box::new(GrabAlloc::new(metadata, config)));
 
         Self {
             allocator,

@@ -5,7 +5,7 @@ mod allocator_setup;
 use std::sync::{Barrier, Mutex};
 
 use allocator_setup::TestAllocator;
-use hoarder::allocator::types::AllocationId;
+use grab_alloc::core::types::AllocationId;
 
 const REGION_BYTES: usize = 2 * 1024 * 1024;
 const THREADS: usize = 4;

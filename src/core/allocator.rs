@@ -1,5 +1,5 @@
-//! hoarder.rs
-use crate::allocator::{region::Region2Mb, types::{AllocationId, Order}};
+//! GrabAlloc.rs
+use crate::core::{region::Region2Mb, types::{AllocationId, Order}};
 
 use core::{
     sync::atomic::{
@@ -19,7 +19,7 @@ const SEARCH_MASK: u64 = 0x0101_0101_0101_0101;
 
 /// Allocator configuration. Must be passed to the allocator on
 /// initialization.
-pub struct AllocatorConfig {
+pub struct GrabConfig {
     /// The total number of pages in memory.
     pub page_count: usize,
 
@@ -50,7 +50,7 @@ pub struct AllocatorConfig {
 /// | `level0`     | [`AtomicU64`]       | `TOTAL_REGIONS / 64` |
 /// | `owner`      | [`AtomicU16`]       | `TOTAL_REGIONS`      |
 /// | `range`      | [[`AtomicU64`]; 2]  | `CPU_COUNT`          |
-pub struct HoarderMetadata<'a> {
+pub struct GrabMetadata<'a> {
     pub regions: &'a [Region2Mb],
 
     pub summary0: &'a [PaddedAtomicU64],
@@ -63,18 +63,18 @@ pub struct HoarderMetadata<'a> {
 }
 
 /// The main allocator.
-pub struct Hoarder<'a> {
+pub struct GrabAlloc<'a> {
     /// An array of the regions, representing the actual memory itself.
     regions: &'a [Region2Mb],
     free_region_map: FreeRegionMap<'a>,
     owner: &'a [AtomicU16],
     range: &'a [[AtomicU64; 2]],
-    config: AllocatorConfig,
+    config: GrabConfig,
     summary: AvailabilitySummary<'a>,
 }
 
-impl<'a> Hoarder<'a> {
-    pub fn new(metadata: HoarderMetadata<'a>, config: AllocatorConfig) -> Self {
+impl<'a> GrabAlloc<'a> {
+    pub fn new(metadata: GrabMetadata<'a>, config: GrabConfig) -> Self {
         let regions = metadata.regions;
         let owner = metadata.owner;
         let range = metadata.range;
@@ -338,14 +338,14 @@ pub struct Handle {
     owned: PerHandleOwnership,
 
     /// A reference to the actual allocator.
-    allocator: &'static Hoarder<'static>,    
+    allocator: &'static GrabAlloc<'static>,    
 }
 
 impl Handle {
     /// Returns a new instantiated handle. This must only be called once per core, during
     /// initialization.
     #[allow(clippy::new_without_default)]
-    pub fn new(core_id: usize, mut owned: PerHandleOwnership, allocator: &'static Hoarder<'static>) -> Self {
+    pub fn new(core_id: usize, mut owned: PerHandleOwnership, allocator: &'static GrabAlloc<'static>) -> Self {
         allocator.init_core_regions(core_id, &mut owned);
         Self { core_id, owned, allocator }
     }

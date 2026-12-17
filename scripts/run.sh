@@ -36,8 +36,8 @@ fi
 
 mkdir -p "$OUT_DIR"
 
-HOARDER_X="$(IFS=,; echo "${THREAD_VALUES[*]}")"
-HOARDER_ORDERS="$(IFS=,; echo "${ORDER_VALUES[*]}")"
+GRAB_X="$(IFS=,; echo "${THREAD_VALUES[*]}")"
+GRAB_ORDERS="$(IFS=,; echo "${ORDER_VALUES[*]}")"
 
 LLFREE_X_ARGS=()
 for n in "${THREAD_VALUES[@]}"; do
@@ -75,7 +75,7 @@ else
 fi
 
 if [[ ! "$MEMORY_GIB" =~ ^[0-9]+$ ]] || (( MEMORY_GIB != RUNNER_MEMORY_GIB )); then
-    echo "MEMORY_GIB=$MEMORY_GIB must match the Hoarder runner capacity (${RUNNER_MEMORY_GIB} GiB)" >&2
+    echo "MEMORY_GIB=$MEMORY_GIB must match the GRAB runner capacity (${RUNNER_MEMORY_GIB} GiB)" >&2
     exit 2
 fi
 
@@ -100,14 +100,14 @@ for bench in "${BENCHMARKS[@]}"; do
         "${LLFREE_X_ARGS[@]}" \
         "${LLFREE_ORDER_ARGS[@]}"
 
-    echo "== $bench: HOARDER =="
+    echo "== $bench: GRAB =="
     run_runner \
         "$bench" \
         --threads "$MAX_THREADS" \
         --iterations "$ITERATIONS" \
-        --x "$HOARDER_X" \
-        --orders "$HOARDER_ORDERS" \
-        --outfile "$OUT_DIR/hoarder_${bench}.csv"
+        --x "$GRAB_X" \
+        --orders "$GRAB_ORDERS" \
+        --outfile "$OUT_DIR/GRAB_${bench}.csv"
 done
 
 echo "CSV results are in: $OUT_DIR"

@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicU16, AtomicU64};
 use std::sync::{Barrier, OnceLock};
 use std::time::Instant;
 
-use hoarder::allocator::hoarder::{
-    AllocatorConfig, Handle, Hoarder, HoarderMetadata, PaddedAtomicU64,
+use grab_alloc::core::allocator::{
+    GrabConfig, Handle, GrabAlloc, GrabMetadata, PaddedAtomicU64,
 };
-use hoarder::allocator::region::Region2Mb;
-use hoarder::allocator::types::AllocationId;
+use grab_alloc::core::region::Region2Mb;
+use grab_alloc::core::types::AllocationId;
 
 const FRAME_SIZE_BYTES: usize = 4096;
 const GIB: usize = 1024 * 1024 * 1024;
@@ -38,11 +38,11 @@ static OWNER: [AtomicU16; TOTAL_REGIONS] =
 static RANGE: [[AtomicU64; 2]; CPU_COUNT] =
     [const { [const { AtomicU64::new(0) }; 2] }; CPU_COUNT];
 
-static ALLOC: OnceLock<Hoarder<'static>> = OnceLock::new();
+static ALLOC: OnceLock<GrabAlloc<'static>> = OnceLock::new();
 
-fn allocator() -> &'static Hoarder<'static> {
+fn allocator() -> &'static GrabAlloc<'static> {
     ALLOC.get_or_init(|| {
-        let metadata = HoarderMetadata {
+        let metadata = GrabMetadata {
             regions: &REGIONS[..],
             summary0: &SUMMARY0[..],
             summary1: &SUMMARY1[..],
@@ -51,13 +51,13 @@ fn allocator() -> &'static Hoarder<'static> {
             range: &RANGE[..],
         };
 
-        let config: AllocatorConfig = AllocatorConfig {
+        let config: GrabConfig = GrabConfig {
             page_count: MEM_SIZE_BYTES / FRAME_SIZE_BYTES,
             cpu_count: CPU_COUNT,
             min_regions_held: MIN_REGIONS_HELD,
             reserved_space_per_core: RESERVED_SPACE_PER_CORE,
         };
-        Hoarder::new(metadata, config)
+        GrabAlloc::new(metadata, config)
     })
 }
 
@@ -206,13 +206,13 @@ fn main() {
 
     assert!(
         max_threads > 0 && max_threads <= CPU_COUNT,
-        "requested owner count exceeds the selected Hoarder backend limit"
+        "requested owner count exceeds the selected GrabAlloc backend limit"
     );
     assert!(iterations > 0);
     assert!(x_values.iter().all(|&x| x > 0 && x <= max_threads));
     assert!(
         orders.iter().all(|&order| order <= MAX_SUPPORTED_ORDER),
-        "requested order is unsupported by the Hoarder backend"
+        "requested order is unsupported by the GrabAlloc backend"
     );
 
     let cores = online_cpus();
@@ -237,7 +237,7 @@ fn main() {
                 let perf = run(workload, order, max_threads, x);
                 writeln!(
                     out,
-                    "HOARDER,{x},{order},{iteration},{memory_gib},{}",
+                    "GrabAlloc,{x},{order},{iteration},{memory_gib},{}",
                     perf.csv()
                 )
                 .unwrap();
@@ -309,7 +309,7 @@ fn bulk_worker(
         let timer = Instant::now();
         for _ in 0..allocs {
             pages.push(black_box(
-                handle.alloc(order).expect("Hoarder allocation failed"),
+                handle.alloc(order).expect("GrabAlloc allocation failed"),
             ));
         }
         get_ns += timer.elapsed().as_nanos() / allocs as u128;
@@ -341,14 +341,14 @@ fn repeat_worker(
 ) -> Perf {
     pin_worker(cpu);
     for _ in 0..allocs {
-        black_box(handle.alloc(order).expect("Hoarder allocation failed"));
+        black_box(handle.alloc(order).expect("GrabAlloc allocation failed"));
     }
 
     barrier.wait();
     let timer = Instant::now();
     for _ in 0..repetitions {
         for _ in 0..allocs {
-            let page = black_box(handle.alloc(order).expect("Hoarder allocation failed"));
+            let page = black_box(handle.alloc(order).expect("GrabAlloc allocation failed"));
             handle.free(page);
         }
     }
@@ -448,7 +448,7 @@ fn rand_run(
                             slots.set(
                                 cpu * allocs + offset,
                                 black_box(
-                                    handle.alloc(order).expect("Hoarder allocation failed"),
+                                    handle.alloc(order).expect("GrabAlloc allocation failed"),
                                 ),
                             );
                         }

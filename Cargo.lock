@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "hoarder"
+name = "grab_alloc"
 version = "0.1.0"
 dependencies = [
  "libc",

@@ -7,7 +7,7 @@ use core::sync::atomic::{
     Ordering::{AcqRel, Acquire, Relaxed, Release}
 };
 
-use crate::allocator::types::{AllocationId, Order};
+use crate::core::types::{AllocationId, Order};
 
 /// A representation of a 2MiB region.
 /// 
@@ -56,7 +56,7 @@ impl Region2Mb {
                     }
 
                     // The region is not necessarily completely unavailable.
-                    // However, the hoarder code always calculates the greatest free order
+                    // However, the core allocator code always calculates the greatest free order
                     // anyways, so this should be fine for now.
                     return (None, Order::from(0));
                 }

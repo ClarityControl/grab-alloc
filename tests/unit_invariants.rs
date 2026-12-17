@@ -1,8 +1,7 @@
 //! tests/unit_invariants.rs
-//! Layer 1: Deterministic unit & boundary tests for Order, AllocationId,
-//! Region2Mb, and Hoarder.
+//! Layer 1: Deterministic unit & boundary tests for Order, AllocationId and Region2Mb.
 
-use hoarder::allocator::{
+use grab_alloc::core::{
     region::Region2Mb,
     types::{AllocationId, Order},
 };

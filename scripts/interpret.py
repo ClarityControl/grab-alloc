@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize Forest/LLFree benchmark CSVs and build a standalone HTML report."""
+"""Summarize GRAB/LLFree benchmark CSVs and build a standalone HTML report."""
 
 from __future__ import annotations
 
