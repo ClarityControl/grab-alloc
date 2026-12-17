@@ -2,7 +2,7 @@ use std::cell::UnsafeCell;
 use std::fs::File;
 use std::hint::black_box;
 use std::io::{BufWriter, Write};
-use std::sync::atomic::{AtomicU16, AtomicU64};
+use std::sync::atomic::{AtomicU64};
 use std::sync::{Barrier, OnceLock};
 use std::time::Instant;
 
@@ -19,7 +19,6 @@ const CPU_COUNT: usize = 16;
 
 const BYTES_PER_REGION: usize = 2 * 1024 * 1024;
 const TOTAL_REGIONS: usize = MEM_SIZE_BYTES / BYTES_PER_REGION;
-const OWNERSHIP_WORDS: usize = TOTAL_REGIONS.div_ceil(64);
 
 const MIN_REGIONS_HELD: usize = 8;
 const RESERVED_SPACE_PER_CORE: usize = TOTAL_REGIONS / CPU_COUNT;
@@ -31,12 +30,6 @@ static SUMMARY0: [PaddedAtomicU64; TOTAL_REGIONS / 8] =
     [const { PaddedAtomicU64(AtomicU64::new(u64::MAX)) }; TOTAL_REGIONS / 8];
 static SUMMARY1: [PaddedAtomicU64; TOTAL_REGIONS / 64] =
     [const { PaddedAtomicU64(AtomicU64::new(u64::MAX)) }; TOTAL_REGIONS / 64];
-static LEVEL0: [AtomicU64; OWNERSHIP_WORDS] =
-    [const { AtomicU64::new(u64::MAX) }; OWNERSHIP_WORDS];
-static OWNER: [AtomicU16; TOTAL_REGIONS] =
-    [const { AtomicU16::new(u16::MAX) }; TOTAL_REGIONS];
-static RANGE: [[AtomicU64; 2]; CPU_COUNT] =
-    [const { [const { AtomicU64::new(0) }; 2] }; CPU_COUNT];
 
 static ALLOC: OnceLock<GrabAlloc<'static>> = OnceLock::new();
 
@@ -46,9 +39,6 @@ fn allocator() -> &'static GrabAlloc<'static> {
             regions: &REGIONS[..],
             summary0: &SUMMARY0[..],
             summary1: &SUMMARY1[..],
-            level0: &LEVEL0[..],
-            owner: &OWNER[..],
-            range: &RANGE[..],
         };
 
         let config: GrabConfig = GrabConfig {
@@ -61,13 +51,8 @@ fn allocator() -> &'static GrabAlloc<'static> {
     })
 }
 
-fn new_owned_slice() -> &'static mut [u64] {
-    let boxed: Box<[u64; OWNERSHIP_WORDS]> = Box::new([0u64; OWNERSHIP_WORDS]);
-    &mut Box::leak(boxed)[..]
-}
-
 fn new_handle(cpu: usize) -> Handle {
-    Handle::new(cpu, new_owned_slice(), allocator())
+    Handle::new(cpu, allocator())
 }
 
 #[derive(Clone, Copy)]

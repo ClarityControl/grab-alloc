@@ -8,6 +8,9 @@ MAX_THREADS="${MAX_THREADS:-16}"
 ITERATIONS="${ITERATIONS:-20}"
 ORDERS="${ORDERS:-0 1 2 3 4 5 6 9}"
 NEEDLE_ORDERS="${NEEDLE_ORDERS:-6 9}"
+CHURN_LIVE="${CHURN_LIVE:-25,50,75}"
+CHURN_PROFILES="${CHURN_PROFILES:-small,mixed,thp}"
+CHURN_FACTOR="${CHURN_FACTOR:-4}"
 
 MEMORY_GIB="${MEMORY_GIB:-8}"
 
@@ -47,7 +50,7 @@ done
 if (($#)); then
     BENCHMARKS=("$@")
 else
-    BENCHMARKS=(bulk repeat rand claim_pressure steal_pressure fragmentation needle)
+    BENCHMARKS=(bulk repeat rand claim_pressure steal_pressure fragmentation needle churn)
 fi
 
 mkdir -p "$OUT_DIR"
@@ -100,15 +103,23 @@ fi
 
 for bench in "${BENCHMARKS[@]}"; do
     case "$bench" in
-        bulk|repeat|rand|claim_pressure|steal_pressure|fragmentation|needle) ;;
+        bulk|repeat|rand|claim_pressure|steal_pressure|fragmentation|needle|churn) ;;
         *)
-            echo "Unknown workload: $bench (use bulk, repeat, rand, claim_pressure, steal_pressure, fragmentation, needle)" >&2
+            echo "Unknown workload: $bench (use bulk, repeat, rand, claim_pressure, steal_pressure, fragmentation, needle, churn)" >&2
             exit 2
             ;;
     esac
 
-    if [[ "$bench" == claim_pressure || "$bench" == steal_pressure || "$bench" == fragmentation || "$bench" == needle ]]; then
+    if [[ "$bench" == claim_pressure || "$bench" == steal_pressure || "$bench" == fragmentation || "$bench" == needle || "$bench" == churn ]]; then
         echo "== joint $bench: LLFree + GRAB (shared runner) =="
+        if [[ "$bench" == churn ]]; then
+            (cd -- "$RUNNER_ROOT" && THREADS="$MAX_THREADS" cargo +stable run --quiet --release \
+                --locked --manifest-path "$RUNNER_MANIFEST" --bin joint-runner -- \
+                --workload churn --live "$CHURN_LIVE" --profiles "$CHURN_PROFILES" \
+                --churn "$CHURN_FACTOR" --iterations "$ITERATIONS" \
+                --outfile "$OUT_DIR/joint_churn.csv")
+            continue
+        fi
         workload_orders="$GRAB_ORDERS"
         if [[ "$bench" == needle ]]; then
             workload_orders="$(IFS=,; echo "${NEEDLE_ORDER_VALUES[*]}")"

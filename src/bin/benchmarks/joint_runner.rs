@@ -1,5 +1,19 @@
-//! Shared pressure and fragmentation workloads for GRAB and LLFree.
+//! Shared pressure, fragmentation and aging workloads for GRAB and LLFree.
 //! Both implementations are called through the same trait object in the timed loops.
+//!
+//! Workloads:
+//! - `claim_pressure`: workers allocate 90% of capacity; reports how many allocations landed
+//!   outside the worker's nominal slab (`capacity / CPUS`) on stderr.
+//! - `steal_pressure`: one worker fills memory, frees one block per region, a second worker
+//!   reuses those holes (sparse regions held by another core).
+//! - `fragmentation`: fill at order 0, free alternating runs shorter than the probe, then time
+//!   probes. Every probe fails by construction, so this measures FAILURE LATENCY only. For
+//!   how fragmented memory actually is, use `churn`.
+//! - `needle`: find the only free aligned blocks in a sea of partially free ones.
+//! - `churn`: aging workload with ground-truth fragmentation metrics (see `run_churn`).
+//!
+//! Environment: `THREADS` (default 4), `CPUS` (core count handed to GRAB and LLFree, default
+//! `CORES`), `WORKERS` (claim_pressure worker cap, default 8).
 
 use std::{
     fs::File,
@@ -18,22 +32,37 @@ use llfree::{Alloc, Classing, FrameId, Init, LLFree, MetaData, Request};
 const GIB: usize = 1024 * 1024 * 1024;
 const CAPACITY: usize = 8 * GIB;
 const PAGE: usize = 4096;
+const SLOTS: usize = CAPACITY / PAGE;
 const REGIONS: usize = CAPACITY / (2 * 1024 * 1024);
 const CORES: usize = 16;
-const WORDS: usize = REGIONS.div_ceil(64);
 const MAX_ORDER: usize = 9;
+
+/// Number of cores configured in both allocators. Defaults to `CORES`; set `CPUS=8` so the
+/// reserved space per core matches the number of threads actually running.
+fn cpus() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("CPUS")
+            .ok()
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(CORES)
+    })
+}
+
+/// Cap on active claim_pressure workers (the workers' demand must exceed their reserved range
+/// for the test to exercise overflow).
+fn worker_cap() -> usize {
+    std::env::var("WORKERS")
+        .ok()
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(8)
+}
 
 static REGION_DATA: [Region2Mb; REGIONS] = [const { Region2Mb::new() }; REGIONS];
 static S0: [PaddedAtomicU64; REGIONS / 8] =
     [const { PaddedAtomicU64(std::sync::atomic::AtomicU64::new(u64::MAX)) }; REGIONS / 8];
 static S1: [PaddedAtomicU64; REGIONS / 64] =
     [const { PaddedAtomicU64(std::sync::atomic::AtomicU64::new(u64::MAX)) }; REGIONS / 64];
-static L0: [std::sync::atomic::AtomicU64; WORDS] =
-    [const { std::sync::atomic::AtomicU64::new(u64::MAX) }; WORDS];
-static OWNER: [std::sync::atomic::AtomicU16; REGIONS] =
-    [const { std::sync::atomic::AtomicU16::new(u16::MAX) }; REGIONS];
-static RANGE: [[std::sync::atomic::AtomicU64; 2]; CORES] =
-    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; CORES];
 static GRAB: OnceLock<GrabAlloc<'static>> = OnceLock::new();
 
 fn grab() -> &'static GrabAlloc<'static> {
@@ -43,15 +72,12 @@ fn grab() -> &'static GrabAlloc<'static> {
                 regions: &REGION_DATA,
                 summary0: &S0,
                 summary1: &S1,
-                level0: &L0,
-                owner: &OWNER,
-                range: &RANGE,
             },
             GrabConfig {
                 page_count: CAPACITY / PAGE,
-                cpu_count: CORES,
+                cpu_count: cpus(),
                 min_regions_held: 8,
-                reserved_space_per_core: REGIONS / CORES,
+                reserved_space_per_core: REGIONS / cpus(),
             },
         )
     })
@@ -139,8 +165,7 @@ impl WorkerAlloc for LlWorker<'_> {
 }
 
 fn new_grab_worker(cpu: usize) -> GrabWorker {
-    let owned = Box::leak(vec![0u64; WORDS].into_boxed_slice());
-    GrabWorker(Handle::new(cpu, owned, grab()))
+    GrabWorker(Handle::new(cpu, grab()))
 }
 
 struct LlBacking {
@@ -149,6 +174,13 @@ struct LlBacking {
 }
 unsafe impl Send for LlBacking {}
 unsafe impl Sync for LlBacking {}
+impl Drop for LlBacking {
+    /// Churn builds a fresh LLFree per sample, so release the address space each time.
+    /// (The allocator metadata is leaked; it is small.)
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self._mapping, CAPACITY) };
+    }
+}
 fn new_llfree() -> LlBacking {
     let bytes = CAPACITY;
     let ptr = unsafe {
@@ -169,7 +201,7 @@ fn new_llfree() -> LlBacking {
     let frames = CAPACITY / llfree::FRAME_SIZE;
     let _zone =
         unsafe { std::slice::from_raw_parts_mut(ptr.cast::<llfree::frame::Frame>(), frames) };
-    let (classing, _) = Classing::simple(CORES);
+    let (classing, _) = Classing::simple(cpus());
     let size = LLFree::metadata_size(&classing, frames);
     let alloc = LLFree::new(frames, Init::FreeAll, &classing, MetaData::alloc(&size)).unwrap();
     LlBacking {
@@ -202,6 +234,7 @@ struct ResultRow {
 }
 
 fn run_pressure<'a>(
+    name: &str,
     make: &'a (dyn Fn(usize) -> Box<dyn WorkerAlloc + 'a> + Sync),
     threads: usize,
     skew: bool,
@@ -212,8 +245,9 @@ fn run_pressure<'a>(
     let total_allocs = CAPACITY / PAGE / pages_per_alloc;
     if skew {
         grab().reset();
-        // Fill every region under worker 0 so all regions become owned. Free one page per
-        // region while retaining the ownership, then time worker 1 consuming those holes.
+        // Fill every region under worker 0, then free one block per region and time worker 1
+        // consuming those holes. (GRAB no longer has ownership; this measures reuse of sparse
+        // regions that another core filled.)
         let mut owner = make(0);
         let mut requester = make(1);
         let mut held = Vec::with_capacity(total_allocs);
@@ -277,11 +311,13 @@ fn run_pressure<'a>(
         };
     }
     grab().reset();
-    let workers = threads.min(8);
+    let workers = threads.min(worker_cap());
     let barrier = Arc::new(Barrier::new(workers));
     let allocations_per_thread = total_allocs * 9 / 10 / workers;
     let mut success = 0;
+    let mut outside = 0usize;
     let mut get_total = 0u128;
+    let slab = (REGIONS / cpus()).max(1);
     let mut held: Vec<Vec<Id>> = (0..workers).map(|_| Vec::new()).collect();
     std::thread::scope(|scope| {
         let mut joins = Vec::new();
@@ -304,15 +340,22 @@ fn run_pressure<'a>(
                 (start.elapsed().as_nanos(), ids)
             }));
         }
-        for j in joins {
+        for (cpu, j) in joins.into_iter().enumerate() {
             let (ns, ids) = j.join().unwrap();
             get_total += ns;
             success += ids.len();
+            outside += ids.iter().filter(|id| id.region() / slab != cpu).count();
             held[0].extend(ids);
         }
     });
     let live_bytes = success * pages_per_alloc * PAGE;
     let alloc_ns = get_total / workers as u128 / (success / workers).max(1) as u128;
+    eprintln!(
+        "claim_pressure {name} order {order} iter {iteration}: {:.1}% of {success} allocations \
+         outside the worker's own slab (cpus={}, slab={slab} regions, workers={workers})",
+        100.0 * outside as f64 / success.max(1) as f64,
+        cpus()
+    );
     // Free the held set with the same worker-dispatch interface; IDs are intentionally shared
     // across workers, matching the cross-owner frees in the allocator comparison.
     let put_start = Instant::now();
@@ -490,6 +533,421 @@ fn run_needle<'a>(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Churn: aging workload with ground-truth fragmentation metrics.
+//
+// 1. Fill: every thread allocates blocks (sizes drawn from a profile) until its share of
+//    `live_pct` of capacity is live.
+// 2. Churn: for `factor * blocks` steps a thread frees a random live block of its own and
+//    allocates new random-size blocks until it is back at its target. Live memory hovers
+//    around the target while the layout ages.
+// 3. Measure. The harness knows every live block, so it builds the true allocation map and
+//    computes layout metrics that do NOT depend on what the allocator claims:
+//      - free 2 MiB regions and free aligned 256 KiB blocks, against the ideal for the live
+//        size (`preservation`);
+//      - regions touched at all (`spread`), and fully used regions.
+//    Overlapping, out-of-range or leaf-crossing blocks abort the run (orders 6 and 9 must
+//    also be naturally aligned; GRAB's orders 0-5 are not). Then, single-threaded:
+//      - how many order-9 / order-6 blocks the allocator can actually hand out, each one
+//        verified free against the ground truth (`extraction`; below 100% of the true free
+//        count means the allocator cannot find memory that is there: policy or stale
+//        summaries);
+//      - the latency of those successful and of the final failing probes.
+//    Finally a random half of the live blocks is freed and the free regions are recounted
+//    (`recovery`: how much contiguous memory comes back when half the load goes away).
+// ---------------------------------------------------------------------------------------------
+
+struct Profile {
+    name: &'static str,
+    /// (order, weight)
+    mix: &'static [(usize, u32)],
+}
+const PROFILES: [Profile; 3] = [
+    Profile {
+        name: "small",
+        mix: &[(0, 70), (1, 15), (2, 10), (3, 5)],
+    },
+    Profile {
+        name: "mixed",
+        mix: &[(0, 50), (1, 15), (2, 10), (3, 8), (4, 6), (5, 6), (6, 5)],
+    },
+    Profile {
+        name: "thp",
+        mix: &[(0, 48), (1, 15), (2, 10), (3, 8), (4, 6), (5, 5), (6, 5), (9, 3)],
+    },
+];
+
+struct Rng(u64);
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        ((self.next() >> 11) % n as u64) as usize
+    }
+}
+
+fn pick_order(p: &Profile, total: u32, rng: &mut Rng) -> usize {
+    let mut r = rng.below(total as usize) as u32;
+    for &(order, weight) in p.mix {
+        if r < weight {
+            return order;
+        }
+        r -= weight;
+    }
+    unreachable!()
+}
+
+struct ThreadOut {
+    blocks: Vec<(Id, u8)>,
+    fails: usize,
+    fill_ns: u128,
+    fill_allocs: usize,
+    churn_ns: u128,
+    churn_calls: usize,
+}
+
+fn churn_thread(
+    w: &mut dyn WorkerAlloc,
+    p: &Profile,
+    target: usize,
+    factor: usize,
+    seed: u64,
+) -> ThreadOut {
+    let total: u32 = p.mix.iter().map(|m| m.1).sum();
+    let mut rng = Rng::new(seed);
+    let mut blocks: Vec<(Id, u8)> = Vec::new();
+    let mut live = 0usize;
+    let mut fails = 0usize;
+
+    let t0 = Instant::now();
+    let mut fill_allocs = 0usize;
+    let mut consecutive = 0;
+    while live < target && consecutive < 64 {
+        let order = pick_order(p, total, &mut rng);
+        match w.get(order) {
+            Some(id) => {
+                blocks.push((id, order as u8));
+                live += 1 << order;
+                fill_allocs += 1;
+                consecutive = 0;
+            }
+            None => {
+                fails += 1;
+                consecutive += 1;
+            }
+        }
+    }
+    let fill_ns = t0.elapsed().as_nanos();
+
+    let ops = factor * blocks.len();
+    let t1 = Instant::now();
+    let mut calls = 0usize;
+    for _ in 0..ops {
+        if blocks.is_empty() {
+            break;
+        }
+        let victim = rng.below(blocks.len());
+        let (id, order) = blocks.swap_remove(victim);
+        w.put(id, order as usize);
+        live -= 1 << order;
+        calls += 1;
+        let mut consecutive = 0;
+        while live < target && consecutive < 8 {
+            let order = pick_order(p, total, &mut rng);
+            match w.get(order) {
+                Some(id) => {
+                    blocks.push((id, order as u8));
+                    live += 1 << order;
+                    calls += 1;
+                    consecutive = 0;
+                }
+                None => {
+                    fails += 1;
+                    consecutive += 1;
+                }
+            }
+        }
+    }
+    let churn_ns = t1.elapsed().as_nanos();
+    ThreadOut {
+        blocks,
+        fails,
+        fill_ns,
+        fill_allocs,
+        churn_ns,
+        churn_calls: calls,
+    }
+}
+
+fn mark(used: &mut [bool], id: Id, order: usize) {
+    let frame = id.frame();
+    let size = 1usize << order;
+    assert!(
+        frame + size <= SLOTS,
+        "allocator returned out-of-range block: frame {frame} order {order}"
+    );
+    if order >= 6 {
+        // Orders 6 and 9 are a whole leaf / whole region, so they are naturally aligned.
+        assert!(
+            frame % size == 0,
+            "allocator returned a misaligned block: frame {frame} order {order}"
+        );
+    } else {
+        // GRAB serves orders 0-5 from any free run inside a leaf, so they are not naturally
+        // aligned. They must still never cross a 64-frame leaf boundary.
+        assert!(
+            frame / 64 == (frame + size - 1) / 64,
+            "block crosses a 64-frame leaf: frame {frame} order {order}"
+        );
+    }
+    for u in &mut used[frame..frame + size] {
+        assert!(
+            !*u,
+            "double allocation: block at frame {frame} order {order} overlaps another live block"
+        );
+        *u = true;
+    }
+}
+
+fn unmark(used: &mut [bool], id: Id, order: usize) {
+    let frame = id.frame();
+    used[frame..frame + (1usize << order)].fill(false);
+}
+
+#[derive(Default, Clone, Copy)]
+struct Layout {
+    live: usize,
+    free_regions: usize,
+    touched: usize,
+    full: usize,
+    free_o6: usize,
+}
+
+fn layout(used: &[bool]) -> Layout {
+    let mut l = Layout::default();
+    for region in used.chunks(512) {
+        let count = region.iter().filter(|&&u| u).count();
+        l.live += count;
+        if count == 0 {
+            l.free_regions += 1;
+        } else {
+            l.touched += 1;
+            if count == 512 {
+                l.full += 1;
+            }
+        }
+        l.free_o6 += region
+            .chunks(64)
+            .filter(|leaf| leaf.iter().all(|&u| !u))
+            .count();
+    }
+    l
+}
+
+fn ideal_regions(live: usize) -> usize {
+    REGIONS - live.div_ceil(512)
+}
+fn ideal_o6(live: usize) -> usize {
+    (SLOTS - live.next_multiple_of(64)) / 64
+}
+
+/// Allocate `order` blocks until the allocator has failed `FAIL_PROBES` times in a row,
+/// verifying every block against the ground truth, then give everything back.
+/// A failing call can change allocator state (LLFree may drain per-core reservations), so a
+/// success AFTER the first failure is counted as `late`, not treated as an error: it means
+/// the allocator needed a retry to find memory that really was free.
+/// Returns (successes including late, ns per success, ns per failing call, late).
+fn probe(w: &mut dyn WorkerAlloc, used: &[bool], order: usize) -> (usize, u128, u128, usize) {
+    const FAIL_PROBES: usize = 64;
+    let size = 1usize << order;
+    let mut seen = vec![false; SLOTS / size];
+    let mut got = Vec::new();
+    let (mut ok_ns, mut fail_ns) = (0u128, 0u128);
+    let (mut fails, mut late, mut consecutive) = (0usize, 0usize, 0usize);
+    loop {
+        let start = Instant::now();
+        let r = w.get(order);
+        let ns = start.elapsed().as_nanos();
+        match r {
+            Some(id) => {
+                ok_ns += ns;
+                let frame = id.frame();
+                assert!(
+                    frame % size == 0
+                        && frame + size <= SLOTS
+                        && !seen[frame / size]
+                        && used[frame..frame + size].iter().all(|&u| !u),
+                    "order {order} probe returned a block that is not free: frame {frame}"
+                );
+                seen[frame / size] = true;
+                got.push(id);
+                if fails > 0 {
+                    late += 1;
+                }
+                consecutive = 0;
+            }
+            None => {
+                fail_ns += ns;
+                fails += 1;
+                consecutive += 1;
+                if consecutive >= FAIL_PROBES {
+                    break;
+                }
+            }
+        }
+    }
+    let ok = got.len();
+    for id in got {
+        w.put(id, order);
+    }
+    (ok, ok_ns / ok.max(1) as u128, fail_ns / fails.max(1) as u128, late)
+}
+
+struct ChurnRow {
+    live_pages: usize,
+    fails: usize,
+    fill_ns: u128,
+    churn_ns: u128,
+    lay: Layout,
+    probe9: (usize, u128, u128, usize),
+    probe6: (usize, u128, u128, usize),
+    rel: Layout,
+}
+
+fn run_churn<'a>(
+    make: &'a (dyn Fn(usize) -> Box<dyn WorkerAlloc + 'a> + Sync),
+    threads: usize,
+    profile: &Profile,
+    live_pct: usize,
+    factor: usize,
+    iteration: usize,
+) -> ChurnRow {
+    grab().reset();
+    let target = SLOTS * live_pct / 100 / threads;
+    let barrier = Barrier::new(threads);
+    let outs: Vec<ThreadOut> = std::thread::scope(|scope| {
+        let joins: Vec<_> = (0..threads)
+            .map(|cpu| {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    pin(cpu);
+                    let mut worker = make(cpu);
+                    barrier.wait();
+                    let seed = ((iteration as u64) << 8) | cpu as u64;
+                    churn_thread(&mut *worker, profile, target, factor, seed)
+                })
+            })
+            .collect();
+        joins.into_iter().map(|j| j.join().unwrap()).collect()
+    });
+
+    let (mut fails, mut fill_ns, mut fill_n, mut churn_ns, mut churn_n) =
+        (0usize, 0u128, 0usize, 0u128, 0usize);
+    let mut all: Vec<(Id, u8)> = Vec::new();
+    for o in outs {
+        fails += o.fails;
+        fill_ns += o.fill_ns;
+        fill_n += o.fill_allocs;
+        churn_ns += o.churn_ns;
+        churn_n += o.churn_calls;
+        all.extend(o.blocks);
+    }
+
+    let mut used = vec![false; SLOTS];
+    for &(id, order) in &all {
+        mark(&mut used, id, order as usize);
+    }
+    let lay = layout(&used);
+
+    let mut w = make(0);
+    let probe9 = probe(&mut *w, &used, 9);
+    let probe6 = probe(&mut *w, &used, 6);
+
+    // Recovery: free a random half of the live blocks and recount contiguous memory.
+    let mut rng = Rng::new(0xC0FFEE ^ iteration as u64);
+    let mut kept = Vec::with_capacity(all.len() / 2 + 1);
+    for (id, order) in all {
+        if rng.below(2) == 0 {
+            w.put(id, order as usize);
+            unmark(&mut used, id, order as usize);
+        } else {
+            kept.push((id, order));
+        }
+    }
+    let rel = layout(&used);
+    for (id, order) in kept {
+        w.put(id, order as usize);
+    }
+    drop(w);
+    grab().reset();
+
+    ChurnRow {
+        live_pages: lay.live,
+        fails,
+        fill_ns: fill_ns / fill_n.max(1) as u128,
+        churn_ns: churn_ns / churn_n.max(1) as u128,
+        lay,
+        probe9,
+        probe6,
+        rel,
+    }
+}
+
+const CHURN_HEADER: &str = "alloc,profile,threads,live_pct,iteration,memory_gib,live_pages,fails,\
+fill_ns,churn_ns,free_pages,free_regions,ideal_regions,free_o6,ideal_o6,touched_regions,\
+full_regions,probe9_ok,probe9_ns,probe9_fail_ns,probe9_late,probe6_ok,probe6_ns,probe6_fail_ns,probe6_late,\
+rel_free_regions,rel_ideal_regions";
+
+fn write_churn_row(
+    out: &mut impl Write,
+    name: &str,
+    profile: &Profile,
+    threads: usize,
+    live_pct: usize,
+    iteration: usize,
+    r: &ChurnRow,
+) {
+    let fields: Vec<String> = vec![
+        name.to_string(),
+        profile.name.to_string(),
+        threads.to_string(),
+        live_pct.to_string(),
+        iteration.to_string(),
+        (CAPACITY / GIB).to_string(),
+        r.live_pages.to_string(),
+        r.fails.to_string(),
+        r.fill_ns.to_string(),
+        r.churn_ns.to_string(),
+        (SLOTS - r.lay.live).to_string(),
+        r.lay.free_regions.to_string(),
+        ideal_regions(r.lay.live).to_string(),
+        r.lay.free_o6.to_string(),
+        ideal_o6(r.lay.live).to_string(),
+        r.lay.touched.to_string(),
+        r.lay.full.to_string(),
+        r.probe9.0.to_string(),
+        r.probe9.1.to_string(),
+        r.probe9.2.to_string(),
+        r.probe9.3.to_string(),
+        r.probe6.0.to_string(),
+        r.probe6.1.to_string(),
+        r.probe6.2.to_string(),
+        r.probe6.3.to_string(),
+        r.rel.free_regions.to_string(),
+        ideal_regions(r.rel.live).to_string(),
+    ];
+    writeln!(out, "{}", fields.join(",")).unwrap();
+}
+
 fn execute<'a>(
     name: &str,
     workload: &str,
@@ -509,10 +967,15 @@ fn execute<'a>(
     for order in ordered {
         for iteration in 0..iterations {
             let r = match workload {
-                "claim_pressure" => run_pressure(make, threads, false, order, iteration),
-                "steal_pressure" => {
-                    run_pressure(make, threads.max(2).min(CORES), true, order, iteration)
-                }
+                "claim_pressure" => run_pressure(name, make, threads, false, order, iteration),
+                "steal_pressure" => run_pressure(
+                    name,
+                    make,
+                    threads.max(2).min(CORES),
+                    true,
+                    order,
+                    iteration,
+                ),
                 "fragmentation" => run_fragment(make, threads, order, iteration),
                 "needle" => run_needle(make, order, iteration),
                 _ => usage(),
@@ -538,33 +1001,88 @@ fn execute<'a>(
 
 fn main() {
     let args: Vec<_> = std::env::args().collect();
-    let option = |name: &str| {
+    let opt = |name: &str| {
         args.windows(2)
             .find(|x| x[0] == name)
             .map(|x| x[1].clone())
-            .unwrap_or_else(|| usage())
     };
+    let option = |name: &str| opt(name).unwrap_or_else(|| usage());
     let outfile = option("--outfile");
     let workload = option("--workload");
     let iterations: usize = option("--iterations").parse().unwrap_or_else(|_| usage());
+    assert!(iterations > 0);
+    let threads = std::env::var("THREADS")
+        .ok()
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(4usize);
+    assert!(threads > 0 && threads <= CORES);
+    assert!(
+        cpus() > 0 && cpus() <= CORES && threads <= cpus(),
+        "THREADS ({threads}) must not exceed CPUS ({})",
+        cpus()
+    );
+    let mut out = BufWriter::new(File::create(outfile).expect("create CSV"));
+
+    if workload == "churn" {
+        let lives: Vec<usize> = opt("--live")
+            .unwrap_or_else(|| "25,50,75".into())
+            .split(',')
+            .map(|x| x.parse().unwrap_or_else(|_| usage()))
+            .collect();
+        assert!(lives.iter().all(|&l| (1..=95).contains(&l)));
+        let profiles: Vec<&Profile> = opt("--profiles")
+            .unwrap_or_else(|| "small,mixed,thp".into())
+            .split(',')
+            .map(|n| PROFILES.iter().find(|p| p.name == n).unwrap_or_else(|| usage()))
+            .collect();
+        let factor: usize = opt("--churn")
+            .map(|x| x.parse().unwrap_or_else(|_| usage()))
+            .unwrap_or(4);
+        writeln!(out, "{CHURN_HEADER}").unwrap();
+        for profile in profiles {
+            for &live in &lives {
+                for iteration in 0..iterations {
+                    // Interleave the allocators sample by sample so machine drift hits both.
+                    // LLFree gets a fresh instance per sample; GRAB is reset.
+                    {
+                        let ll = new_llfree();
+                        let r = run_churn(
+                            &|cpu| Box::new(LlWorker(&ll.alloc, cpu)),
+                            threads,
+                            profile,
+                            live,
+                            factor,
+                            iteration,
+                        );
+                        write_churn_row(&mut out, "LLFree", profile, threads, live, iteration, &r);
+                    }
+                    let r = run_churn(
+                        &|cpu| Box::new(new_grab_worker(cpu)),
+                        threads,
+                        profile,
+                        live,
+                        factor,
+                        iteration,
+                    );
+                    write_churn_row(&mut out, "GRAB", profile, threads, live, iteration, &r);
+                    out.flush().unwrap();
+                }
+            }
+        }
+        return;
+    }
+
     let orders: Vec<usize> = option("--orders")
         .split(',')
         .map(|order| order.parse().unwrap_or_else(|_| usage()))
         .collect();
-    assert!(iterations > 0);
     assert!(
         !orders.is_empty()
             && orders
                 .iter()
                 .all(|&order| order <= MAX_ORDER && order != 7 && order != 8)
     );
-    let threads = std::env::var("THREADS")
-        .ok()
-        .and_then(|x| x.parse().ok())
-        .unwrap_or(4usize);
-    assert!(threads > 0 && threads <= CORES);
     let ll = new_llfree();
-    let mut out = BufWriter::new(File::create(outfile).expect("create CSV"));
     writeln!(
         out,
         "alloc,workload,x,order,iteration,memory,get_avg,put_avg,allocs,failed,live_bytes"
@@ -592,7 +1110,11 @@ fn main() {
 
 fn usage() -> ! {
     eprintln!(
-        "Usage: joint-runner --workload <claim_pressure|steal_pressure|fragmentation|needle> --orders 0,1,...,9 --iterations N --outfile PATH (THREADS=N; needle supports orders 6 and 9)"
+        "Usage: joint-runner --workload <claim_pressure|steal_pressure|fragmentation|needle> \
+         --orders 0,1,...,9 --iterations N --outfile PATH\n\
+         \x20      joint-runner --workload churn --iterations N --outfile PATH \
+         [--live 25,50,75] [--profiles small,mixed,thp] [--churn 4]\n\
+         env: THREADS=N CPUS=N WORKERS=N (needle supports orders 6 and 9)"
     );
     std::process::exit(2)
 }
