@@ -202,25 +202,38 @@ impl<'a> GrabAlloc<'a> {
                     let summary0_block_idx = summary1_start * 8 + lane;
                     if summary0_block_idx != start / 8 { summary0_mask = mask; }
 
-                    let summary0_block = self.summary.load_summary0(summary0_block_idx, summary0_mask);
-
                     if (owned[summary1_start] & byte_lane_mask(lane)) != 0 || is_stealing {
+                        let summary0_block = self.summary.load_summary0(summary0_block_idx, summary0_mask);
+
                         let (alloc_idx, new_order) = 
                             self.scan_summary0_block(core_id, order, summary0_block_idx, summary0_block, is_stealing);
 
                         if alloc_idx.is_some() { return alloc_idx; }
 
-                        let new_order_mask = !byte_lane_mask(lane) | place_lane_bits(new_order.raw(), lane);
-                        self.summary.summary1[summary1_start].0.fetch_and(new_order_mask, AcqRel);
-                        
-                        let summary0_block = self.summary.load_summary0(summary0_block_idx, usize::MAX);
+                        let word = self.summary.summary1[summary1_start].0.load(Relaxed);
+                        let current_order = ((word >> (lane * 8)) as u8).trailing_ones() as usize;
 
-                        self.reconcile_summary1(
-                            summary1_start,
-                            summary0_block,
-                            new_order,
-                            lane
-                        );
+                        let mut summary0_block = self.summary.load_summary0(summary0_block_idx, usize::MAX);
+                        
+                        let mut new_order = 0usize;
+                        while summary0_block != 0 {
+                            summary0_block &= !((SEARCH_MASK << new_order) as usize);
+                            new_order += 1;
+                        }
+
+                        if new_order < current_order {
+                            let new_order = if new_order == 0 { Order::from(0) } else { Order::translate(new_order - 1) };
+                            let new_order_mask = !byte_lane_mask(lane) | place_lane_bits(new_order.raw(), lane);
+                            self.summary.summary1[summary1_start].0.fetch_and(new_order_mask, AcqRel);                        
+                            let summary0_block = self.summary.load_summary0(summary0_block_idx, usize::MAX);
+
+                            self.reconcile_summary1(
+                                summary1_start,
+                                summary0_block,
+                                new_order,
+                                lane
+                            );
+                        }
                     }
 
                     summary1_block &= summary1_block - 1;
