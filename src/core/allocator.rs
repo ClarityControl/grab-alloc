@@ -2,7 +2,7 @@
 use crate::core::{region::Region2Mb, types::{AllocationId, Order}};
 
 use core::sync::atomic::{
-        AtomicBool, AtomicU16, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release},
+        AtomicBool, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release},
     };
 
 /// The size of a 4 KiB page in bytes.
@@ -52,18 +52,12 @@ pub struct GrabMetadata<'a> {
 
     pub summary0: &'a [PaddedAtomicU64],
     pub summary1: &'a [PaddedAtomicU64],
-
-    pub level0: &'a [AtomicU64],
-
-    pub owner: &'a [AtomicU16],
-    pub range: &'a [[AtomicU64; 2]]
 }
 
 /// The main allocator.
 pub struct GrabAlloc<'a> {
     /// An array of the regions, representing the actual memory itself.
     regions: &'a [Region2Mb],
-    free_region_map: FreeRegionMap<'a>,
     config: GrabConfig,
     summary: AvailabilitySummary<'a>,
 }
@@ -77,57 +71,18 @@ impl<'a> GrabAlloc<'a> {
             metadata.summary1,
         );
 
-        let free_region_map = FreeRegionMap::new(metadata.level0);
-
         Self {
             regions,
             summary,
-            free_region_map,
             config,
         }
     }
 
     #[cold]
-    pub fn init_core_regions(&self, core_id: usize, owned: &mut PerHandleOwnership, range: &mut [u64; 2], last_alloc: &mut u64) {
+    pub fn init_core_regions(&self, core_id: usize, base_region: &mut usize) {
         let reserved_space = self.config.reserved_space_per_core;
-        let min_regions = self.config.min_regions_held;
-
-        let start = reserved_space * core_id;
-        let end = start + min_regions;
-
-        for i in start..end {
-            self.free_region_map.alloc_region(i);
-            owned[i / 64] |= 1 << (i % 64);
-        }
-
         let first_region = reserved_space * core_id;
-
-        range[0] = first_region as u64;
-        range[1] = (first_region + min_regions) as u64;
-
-        *last_alloc = first_region as u64;
-    }
-
-    #[inline(always)]
-    pub fn alloc_region(&self, core_id: usize, range: &mut [u64; 2]) -> Option<usize> {
-        if self.free_region_map.is_full.load(Relaxed) {
-            return None;
-        }
-
-        let reserved_space = self.config.reserved_space_per_core;
-
-        if let Some(idx) = self.free_region_map.find_and_alloc_region(core_id, reserved_space) {
-            range[0] = core::cmp::min(idx as u64, range[0]);
-            range[1] = core::cmp::max(idx as u64 + 1, range[1]);
-            return Some(idx);
-        }
-        None
-    }
-
-    #[inline(always)]
-    pub fn free_region(&self, region_idx: usize, owned: &mut PerHandleOwnership) {
-        owned[region_idx / 64] &= !(1 << (region_idx % 64));
-        self.free_region_map.free_region(region_idx);
+        *base_region = first_region;
     }
 
     #[inline(always)]
@@ -166,82 +121,78 @@ impl<'a> GrabAlloc<'a> {
     }
 
     #[inline(always)]
-    pub fn alloc(&self, order: Order, owned: &PerHandleOwnership, is_stealing: bool, range: &[u64; 2]) -> Option<AllocationId> {
-        // Load counter and range
-        let start;
-        let end;
-
-        if !is_stealing {
-            start = range[0] as usize;
-            end = range[1] as usize;
-        } else {
-            start = 0;
-            end = owned.len() * 64;
-        }
-
+    pub fn alloc(&self, order: Order, start: usize) -> Option<AllocationId> {
         // Mask to use in this search
         let mask = (SEARCH_MASK << order.as_num().min(7)) as usize;
 
         // Summary1 traversal indices
-        let mut summary1_start = start / 64;
-        let summary1_end = end.div_ceil(64);
+        let s1_start = start / 64;
+        let s1_end = self.regions.len().div_ceil(64);
 
-        let mut summary0_mask = !((1usize << ((start % 8) * 8)) - 1) & mask;
-        
-        // Iterate from the starting summary1 block to the end
-        while summary1_start < summary1_end {
-            // Only proceed if any region in this block is owned.
-            if owned[summary1_start] != 0 || is_stealing {
-                let mut summary1_block = self.summary.load_summary1(summary1_start, mask);
+        let s0_mask = !((1usize << ((start % 8) * 8)) - 1) & mask;
 
-                while summary1_block != 0 {
-                    let lane = (summary1_block.trailing_zeros() / 8) as usize;
-
-                    let summary0_block_idx = summary1_start * 8 + lane;
-                    if summary0_block_idx != start / 8 { summary0_mask = mask; }
-
-                    if (owned[summary1_start] & byte_lane_mask(lane)) != 0 || is_stealing {
-                        let summary0_block = self.summary.load_summary0(summary0_block_idx, summary0_mask);
-
-                        let owned_byte = (owned[summary1_start] >> (lane * 8)) as u8;
-                        let (alloc_idx, new_order) = 
-                            self.scan_summary0_block(order, summary0_block_idx, summary0_block, owned_byte, is_stealing);
-
-                        if alloc_idx.is_some() { return alloc_idx; }
-
-                        let word = self.summary.summary1[summary1_start].0.load(Relaxed);
-                        let current_order = ((word >> (lane * 8)) as u8).trailing_ones() as usize;
-
-                        let mut summary0_block = self.summary.load_summary0(summary0_block_idx, usize::MAX);
-                        
-                        let mut new_order = 0usize;
-                        while summary0_block != 0 {
-                            summary0_block &= !((SEARCH_MASK << new_order) as usize);
-                            new_order += 1;
-                        }
-
-                        if new_order < current_order {
-                            let new_order = if new_order == 0 { Order::from(0) } else { Order::translate(new_order - 1) };
-                            let new_order_mask = !byte_lane_mask(lane) | place_lane_bits(new_order.raw(), lane);
-                            self.summary.summary1[summary1_start].0.fetch_and(new_order_mask, AcqRel);                        
-                            let summary0_block = self.summary.load_summary0(summary0_block_idx, usize::MAX);
-
-                            self.reconcile_summary1(
-                                summary1_start,
-                                summary0_block,
-                                new_order,
-                                lane
-                            );
-                        }
-                    }
-
-                    summary1_block &= summary1_block - 1;
-                    summary0_mask = mask;
-                }
+        if let Some(alloc_idx) = 
+            self.scan_summary1_block(order, mask, s0_mask, s1_start, s1_end) {
+                return Some(alloc_idx);
             }
 
-            summary1_start += 1;
-            summary0_mask = mask;
+        if let Some(alloc_idx) =
+            self.scan_summary1_block(order, mask, mask, 0, s1_start + 1) {
+                return Some(alloc_idx);
+            }
+
+        None
+    }
+
+    #[inline]
+    fn scan_summary1_block(&self,
+        order: Order,
+        mask: usize,
+        mut s0_mask: usize,
+        s1_start: usize,
+        s1_end: usize) -> Option<AllocationId> {
+        for (idx, s1_atomic) in self.summary.summary1[s1_start..s1_end].iter().enumerate() {
+            let s1_idx = idx + s1_start;
+            let mut s1_block = s1_atomic.0.load(Acquire) & mask as u64;
+
+            while s1_block != 0 {
+                let lane = (s1_block.trailing_zeros() / 8) as usize;
+
+                let s0_idx = s1_idx * 8 + lane;
+
+                let s0_block = self.summary.load_summary0(s0_idx, s0_mask);
+                let alloc_idx = self.scan_summary0_block(order, s0_idx, s0_block);
+
+                if alloc_idx.is_some() { return alloc_idx; }
+
+                let word = self.summary.summary1[s1_idx].0.load(Acquire);
+                let current_order = ((word >> (lane * 8)) as u8).trailing_ones() as usize;
+
+                let mut s0_block = self.summary.load_summary0(s0_idx, usize::MAX);
+                
+                let mut new_order = 0usize;
+                while s0_block != 0 {
+                    s0_block &= !((SEARCH_MASK << new_order) as usize);
+                    new_order += 1;
+                }
+
+                if new_order < current_order {
+                    let new_order = if new_order == 0 { Order::from(0) } else { Order::translate(new_order - 1) };
+                    let new_order_mask = !byte_lane_mask(lane) | place_lane_bits(new_order.raw(), lane);
+                    self.summary.summary1[s1_idx].0.fetch_and(new_order_mask, AcqRel);                        
+                    let s0_block = self.summary.load_summary0(s0_idx, usize::MAX);
+
+                    self.reconcile_summary1(
+                        s1_idx,
+                        s0_block,
+                        new_order,
+                        lane
+                    );
+                }
+
+                s1_block &= s1_block - 1;
+                s0_mask = mask;
+            }
         }
 
         None
@@ -251,55 +202,45 @@ impl<'a> GrabAlloc<'a> {
     fn scan_summary0_block(
         &self, 
         order: Order,
-        summary0_block_idx: usize,
-        mut summary0_block: usize,
-        owned_byte: u8,
-        is_stealing: bool
-    ) -> (Option<AllocationId>, Order) {        
-        // The maximum order tracked across different regions in the summary0 block.
-        let mut new_order = Order::from(0);
-        while summary0_block != 0 {
+        s0_idx: usize,
+        mut s0_block: usize,
+    ) -> Option<AllocationId> {        
+        while s0_block != 0 {
             // Calculate the lane and idx of each region in the block.
-            let region_lane = (summary0_block.trailing_zeros() / 8) as usize;
-            let region_idx = summary0_block_idx * 8 + region_lane;
+            let region_lane = (s0_block.trailing_zeros() / 8) as usize;
+            let region_idx = s0_idx * 8 + region_lane;
 
-            // Allocate only if the region is owned by the calling core.
-            if (((owned_byte >> region_lane) & 1) == 1) || is_stealing {
-                let (alloc_idx, mut ord) = 
-                    self.regions[region_idx].alloc(order);
+            let (alloc_idx, ord) = 
+                self.regions[region_idx].alloc(order);
 
-                // If allocation was successful, add the region id and return.
-                if let Some(mut alloc_idx) = alloc_idx {
-                    if order.as_num() == 9 {
-                        let mask = !byte_lane_mask(region_lane);
-                        self.summary.summary0[summary0_block_idx].0.fetch_and(mask, AcqRel);
-                    }
-                    alloc_idx.set_region_id(region_idx);
-                    return (Some(alloc_idx), Order::from(0));
+            // If allocation was successful, add the region id and return.
+            if let Some(mut alloc_idx) = alloc_idx {
+                if order.as_num() == 9 {
+                    let mask = !byte_lane_mask(region_lane);
+                    self.summary.summary0[s0_idx].0.fetch_and(mask, AcqRel);
                 }
-
-                // If the allocation failed, update summary0
-                let mask = !byte_lane_mask(region_lane) | place_lane_bits(ord.raw(), region_lane);
-                self.summary.summary0[summary0_block_idx].0.fetch_and(mask, AcqRel);
-
-                // If a free happened concurrently, we might end up leaving the state stale low.
-                // Check the greatest free order of the region again.
-                let check = self.regions[region_idx].greatest_free_order();
-
-                // If it is higher, reconcile summary0 with the new order.
-                if check > ord {
-                    let mask = place_lane_bits(check.raw(), region_lane);
-                    self.summary.summary0[summary0_block_idx].0.fetch_or(mask, AcqRel);
-                    ord = check;
-                }
-                
-                new_order |= ord;
+                alloc_idx.set_region_id(region_idx);
+                return Some(alloc_idx);
             }
 
-            summary0_block &= summary0_block - 1;
+            // If the allocation failed, update summary0
+            let mask = !byte_lane_mask(region_lane) | place_lane_bits(ord.raw(), region_lane);
+            self.summary.summary0[s0_idx].0.fetch_and(mask, AcqRel);
+
+            // If a free happened concurrently, we might end up leaving the state stale low.
+            // Check the greatest free order of the region again.
+            let check = self.regions[region_idx].greatest_free_order();
+
+            // If it is higher, reconcile summary0 with the new order.
+            if check > ord {
+                let mask = place_lane_bits(check.raw(), region_lane);
+                self.summary.summary0[s0_idx].0.fetch_or(mask, AcqRel);
+            }
+
+            s0_block &= s0_block - 1;
         }
 
-        (None, new_order)
+        None
     }
 
     #[inline(always)]
@@ -324,8 +265,6 @@ impl<'a> GrabAlloc<'a> {
 
     #[cold]
     pub fn reset(&self) {
-        self.free_region_map.reset();
-
         for region in self.regions.iter() {
             region.reset();
         }
@@ -334,34 +273,27 @@ impl<'a> GrabAlloc<'a> {
     }
 }
 
-type PerHandleOwnership = &'static mut [u64];
-
 #[repr(align(64))]
 /// A per-cpu handle for the allocator.
 pub struct Handle {
     /// The ID of the core owned by this handle.
     pub core_id: usize,
-
-    /// A bitmap of the owned regions.
-    owned: PerHandleOwnership,
-
     /// A reference to the actual allocator.
     allocator: &'static GrabAlloc<'static>,
 
-    range: [u64; 2],    
+    pub base_region: usize,
 
-    last_alloc: u64,
+    pub last_alloc: usize,
 }
 
 impl Handle {
     /// Returns a new instantiated handle. This must only be called once per core, during
     /// initialization.
     #[allow(clippy::new_without_default)]
-    pub fn new(core_id: usize, mut owned: PerHandleOwnership, allocator: &'static GrabAlloc<'static>) -> Self {
-        let mut range = [0u64; 2];
-        let mut last_alloc = 0;
-        allocator.init_core_regions(core_id, &mut owned, &mut range, &mut last_alloc);
-        Self { core_id, owned, allocator, range, last_alloc }
+    pub fn new(core_id: usize, allocator: &'static GrabAlloc<'static>) -> Self {
+        let mut base_region = 0;
+        allocator.init_core_regions(core_id, &mut base_region);
+        Self { core_id, allocator, base_region, last_alloc: base_region }
     }
 
     /// Allocate memory of order `order_raw`, where `order_raw` is between 0 to 9,
@@ -371,28 +303,8 @@ impl Handle {
     pub fn alloc(&mut self, order_raw: usize) -> Option<AllocationId> {
         // Encode order and attempt to allocate.
         let order = Order::translate(order_raw);
-        if let Some(alloc_idx) = self.allocator.alloc(order, &self.owned, false, &[self.last_alloc, self.range[1]]) {
-            self.last_alloc = alloc_idx.get_region_idx() as u64;
-            return Some(alloc_idx);
-        }
-
-        if let Some(alloc_idx) = self.allocator.alloc(order, &self.owned, false, &[self.range[0], self.last_alloc + 1]) {
-            self.last_alloc = alloc_idx.get_region_idx() as u64;
-            return Some(alloc_idx);
-        }
-
-        // If allocation fails, try to own a region and allocate from there.
-        if let Some(idx) = self.allocator.alloc_region(self.core_id, &mut self.range) {
-            self.owned[idx / 64] |= 1 << (idx % 64);
-            if let Some(alloc_idx) = self.allocator.try_alloc(idx, order) {
-                self.last_alloc = alloc_idx.get_region_idx() as u64;
-                return Some(alloc_idx);
-            }
-        }
-
-        // Steal from an unowned region as a last resort.
-        if let Some(alloc_idx) = self.allocator.alloc(order, &self.owned, true, &self.range) {
-            self.last_alloc = alloc_idx.get_region_idx() as u64;
+        if let Some(alloc_idx) = self.allocator.alloc(order, self.base_region) {
+            self.last_alloc = alloc_idx.get_region_idx();
             return Some(alloc_idx);
         }
 

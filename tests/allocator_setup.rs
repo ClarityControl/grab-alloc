@@ -3,7 +3,7 @@ use grab_alloc::core::{
     region::Region2Mb,
 };
 
-use core::sync::atomic::{AtomicU64, AtomicU16};
+use core::sync::atomic::{AtomicU64};
 
 pub struct TestAllocator {
     pub allocator: &'static GrabAlloc<'static>,
@@ -38,32 +38,11 @@ impl TestAllocator {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         );
-        let level0: &'static [AtomicU64] = Box::leak(
-            (0..num_regions.div_ceil(64))
-                .map(|_| AtomicU64::new(u64::MAX))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        );
-        let owner: &'static [AtomicU16] = Box::leak(
-            (0..num_regions)
-                .map(|_| AtomicU16::new(u16::MAX))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        );
-        let range: &'static [[AtomicU64; 2]] = Box::leak(
-            (0..cpu_count)
-                .map(|_| [AtomicU64::new(0), AtomicU64::new(0)])
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        );
 
         let metadata = GrabMetadata {
             regions,
             summary0,
             summary1,
-            level0,
-            owner,
-            range,
         };
 
         let config = GrabConfig {
@@ -84,8 +63,6 @@ impl TestAllocator {
     }
 
     pub fn handle(&mut self, core_id: usize) -> Handle {
-        let owned: &'static mut [u64] =
-            Box::leak(vec![0u64; self.num_regions.div_ceil(64)].into_boxed_slice());
-        Handle::new(core_id, owned, self.allocator)
+        Handle::new(core_id, self.allocator)
     }
 }
