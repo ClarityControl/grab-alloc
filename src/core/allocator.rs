@@ -1,12 +1,9 @@
 //! GrabAlloc.rs
 use crate::core::{region::Region2Mb, types::{AllocationId, Order}};
 
-use core::{
-    sync::atomic::{
-        AtomicU16, AtomicU64,
-        Ordering::{AcqRel, Acquire, Relaxed, Release},
-    },
-};
+use core::sync::atomic::{
+        AtomicBool, AtomicU16, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release},
+    };
 
 /// The size of a 4 KiB page in bytes.
 pub const PAGE_SIZE_BYTES: usize = 4096;
@@ -67,8 +64,6 @@ pub struct GrabAlloc<'a> {
     /// An array of the regions, representing the actual memory itself.
     regions: &'a [Region2Mb],
     free_region_map: FreeRegionMap<'a>,
-    owner: &'a [AtomicU16],
-    range: &'a [[AtomicU64; 2]],
     config: GrabConfig,
     summary: AvailabilitySummary<'a>,
 }
@@ -76,8 +71,6 @@ pub struct GrabAlloc<'a> {
 impl<'a> GrabAlloc<'a> {
     pub fn new(metadata: GrabMetadata<'a>, config: GrabConfig) -> Self {
         let regions = metadata.regions;
-        let owner = metadata.owner;
-        let range = metadata.range;
 
         let summary = AvailabilitySummary::new(
             metadata.summary0,
@@ -90,14 +83,12 @@ impl<'a> GrabAlloc<'a> {
             regions,
             summary,
             free_region_map,
-            owner,
-            range,
             config,
         }
     }
 
     #[cold]
-    pub fn init_core_regions(&self, core_id: usize, owned: &mut PerHandleOwnership) {
+    pub fn init_core_regions(&self, core_id: usize, owned: &mut PerHandleOwnership, range: &mut [u64; 2], last_alloc: &mut u64) {
         let reserved_space = self.config.reserved_space_per_core;
         let min_regions = self.config.min_regions_held;
 
@@ -106,24 +97,28 @@ impl<'a> GrabAlloc<'a> {
 
         for i in start..end {
             self.free_region_map.alloc_region(i);
-            self.owner[i].store(core_id as u16, Relaxed);
             owned[i / 64] |= 1 << (i % 64);
         }
 
         let first_region = reserved_space * core_id;
 
-        self.range[core_id][0].store(first_region as u64, Relaxed);
-        self.range[core_id][1].store((first_region + min_regions) as u64, Relaxed);
+        range[0] = first_region as u64;
+        range[1] = (first_region + min_regions) as u64;
+
+        *last_alloc = first_region as u64;
     }
 
     #[inline(always)]
-    pub fn alloc_region(&self, core_id: usize) -> Option<usize> {
+    pub fn alloc_region(&self, core_id: usize, range: &mut [u64; 2]) -> Option<usize> {
+        if self.free_region_map.is_full.load(Relaxed) {
+            return None;
+        }
+
         let reserved_space = self.config.reserved_space_per_core;
 
         if let Some(idx) = self.free_region_map.find_and_alloc_region(core_id, reserved_space) {
-            self.range[core_id][0].fetch_min(idx as u64, Relaxed);
-            self.range[core_id][1].fetch_max(idx as u64 + 1, Relaxed);
-            self.owner[idx].store(core_id as u16, Relaxed);
+            range[0] = core::cmp::min(idx as u64, range[0]);
+            range[1] = core::cmp::max(idx as u64 + 1, range[1]);
             return Some(idx);
         }
         None
@@ -133,13 +128,16 @@ impl<'a> GrabAlloc<'a> {
     pub fn free_region(&self, region_idx: usize, owned: &mut PerHandleOwnership) {
         owned[region_idx / 64] &= !(1 << (region_idx % 64));
         self.free_region_map.free_region(region_idx);
-        self.owner[region_idx].store(u16::MAX, Relaxed);
     }
 
     #[inline(always)]
     pub fn try_alloc(&self, idx: usize, order: Order) -> Option<AllocationId> {
         let (alloc_idx, _) = self.regions[idx].alloc(order);
         if let Some(mut alloc_idx) = alloc_idx {
+            if order.as_num() == 9 {
+                let mask = !byte_lane_mask(idx % 8);
+                self.summary.summary0[idx / 8].0.fetch_and(mask, AcqRel);
+            }
             alloc_idx.set_region_id(idx);
             return Some(alloc_idx);
         }
@@ -168,17 +166,17 @@ impl<'a> GrabAlloc<'a> {
     }
 
     #[inline(always)]
-    pub fn alloc(&self, order: Order, core_id: usize, owned: &PerHandleOwnership, is_stealing: bool) -> Option<AllocationId> {
+    pub fn alloc(&self, order: Order, owned: &PerHandleOwnership, is_stealing: bool, range: &[u64; 2]) -> Option<AllocationId> {
         // Load counter and range
         let start;
         let end;
 
         if !is_stealing {
-            start = self.range[core_id][0].load(Relaxed) as usize;
-            end = self.range[core_id][1].load(Relaxed) as usize;
+            start = range[0] as usize;
+            end = range[1] as usize;
         } else {
             start = 0;
-            end = self.owner.len();
+            end = owned.len() * 64;
         }
 
         // Mask to use in this search
@@ -205,8 +203,9 @@ impl<'a> GrabAlloc<'a> {
                     if (owned[summary1_start] & byte_lane_mask(lane)) != 0 || is_stealing {
                         let summary0_block = self.summary.load_summary0(summary0_block_idx, summary0_mask);
 
+                        let owned_byte = (owned[summary1_start] >> (lane * 8)) as u8;
                         let (alloc_idx, new_order) = 
-                            self.scan_summary0_block(core_id, order, summary0_block_idx, summary0_block, is_stealing);
+                            self.scan_summary0_block(order, summary0_block_idx, summary0_block, owned_byte, is_stealing);
 
                         if alloc_idx.is_some() { return alloc_idx; }
 
@@ -251,10 +250,10 @@ impl<'a> GrabAlloc<'a> {
     #[inline(always)]
     fn scan_summary0_block(
         &self, 
-        core_id: usize,
         order: Order,
         summary0_block_idx: usize,
         mut summary0_block: usize,
+        owned_byte: u8,
         is_stealing: bool
     ) -> (Option<AllocationId>, Order) {        
         // The maximum order tracked across different regions in the summary0 block.
@@ -263,14 +262,18 @@ impl<'a> GrabAlloc<'a> {
             // Calculate the lane and idx of each region in the block.
             let region_lane = (summary0_block.trailing_zeros() / 8) as usize;
             let region_idx = summary0_block_idx * 8 + region_lane;
-            
+
             // Allocate only if the region is owned by the calling core.
-            if self.owner[region_idx].load(Relaxed) == core_id as u16 || is_stealing {
+            if (((owned_byte >> region_lane) & 1) == 1) || is_stealing {
                 let (alloc_idx, mut ord) = 
                     self.regions[region_idx].alloc(order);
 
                 // If allocation was successful, add the region id and return.
                 if let Some(mut alloc_idx) = alloc_idx {
+                    if order.as_num() == 9 {
+                        let mask = !byte_lane_mask(region_lane);
+                        self.summary.summary0[summary0_block_idx].0.fetch_and(mask, AcqRel);
+                    }
                     alloc_idx.set_region_id(region_idx);
                     return (Some(alloc_idx), Order::from(0));
                 }
@@ -323,25 +326,17 @@ impl<'a> GrabAlloc<'a> {
     pub fn reset(&self) {
         self.free_region_map.reset();
 
-        for owner in self.owner {
-            owner.store(u16::MAX, Relaxed);
-        }
-
         for region in self.regions.iter() {
             region.reset();
         }
 
         self.summary.reset();
-
-        for range in self.range {
-            range[0].store(0, Relaxed);
-            range[1].store(0, Relaxed);
-        }
     }
 }
 
 type PerHandleOwnership = &'static mut [u64];
 
+#[repr(align(64))]
 /// A per-cpu handle for the allocator.
 pub struct Handle {
     /// The ID of the core owned by this handle.
@@ -351,7 +346,11 @@ pub struct Handle {
     owned: PerHandleOwnership,
 
     /// A reference to the actual allocator.
-    allocator: &'static GrabAlloc<'static>,    
+    allocator: &'static GrabAlloc<'static>,
+
+    range: [u64; 2],    
+
+    last_alloc: u64,
 }
 
 impl Handle {
@@ -359,8 +358,10 @@ impl Handle {
     /// initialization.
     #[allow(clippy::new_without_default)]
     pub fn new(core_id: usize, mut owned: PerHandleOwnership, allocator: &'static GrabAlloc<'static>) -> Self {
-        allocator.init_core_regions(core_id, &mut owned);
-        Self { core_id, owned, allocator }
+        let mut range = [0u64; 2];
+        let mut last_alloc = 0;
+        allocator.init_core_regions(core_id, &mut owned, &mut range, &mut last_alloc);
+        Self { core_id, owned, allocator, range, last_alloc }
     }
 
     /// Allocate memory of order `order_raw`, where `order_raw` is between 0 to 9,
@@ -370,20 +371,32 @@ impl Handle {
     pub fn alloc(&mut self, order_raw: usize) -> Option<AllocationId> {
         // Encode order and attempt to allocate.
         let order = Order::translate(order_raw);
-        if let Some(alloc_idx) = self.allocator.alloc(order, self.core_id, &self.owned, false) {
+        if let Some(alloc_idx) = self.allocator.alloc(order, &self.owned, false, &[self.last_alloc, self.range[1]]) {
+            self.last_alloc = alloc_idx.get_region_idx() as u64;
+            return Some(alloc_idx);
+        }
+
+        if let Some(alloc_idx) = self.allocator.alloc(order, &self.owned, false, &[self.range[0], self.last_alloc + 1]) {
+            self.last_alloc = alloc_idx.get_region_idx() as u64;
             return Some(alloc_idx);
         }
 
         // If allocation fails, try to own a region and allocate from there.
-        if let Some(idx) = self.allocator.alloc_region(self.core_id) {
+        if let Some(idx) = self.allocator.alloc_region(self.core_id, &mut self.range) {
             self.owned[idx / 64] |= 1 << (idx % 64);
             if let Some(alloc_idx) = self.allocator.try_alloc(idx, order) {
+                self.last_alloc = alloc_idx.get_region_idx() as u64;
                 return Some(alloc_idx);
             }
         }
 
         // Steal from an unowned region as a last resort.
-        self.allocator.alloc(order, self.core_id, &self.owned, true)
+        if let Some(alloc_idx) = self.allocator.alloc(order, &self.owned, true, &self.range) {
+            self.last_alloc = alloc_idx.get_region_idx() as u64;
+            return Some(alloc_idx);
+        }
+
+        None
     }
 
     /// Free an allocation.
@@ -451,6 +464,7 @@ impl<'a> AvailabilitySummary<'a> {
 /// A bitmap that tracks free regions in memory.
 #[repr(C, align(64))]
 pub struct FreeRegionMap<'a> {
+    pub is_full: AtomicBool,
     pub level0: &'a [AtomicU64],
 }
 
@@ -458,6 +472,7 @@ impl<'a> FreeRegionMap<'a> {
     #[allow(clippy::new_without_default)]
     pub const fn new(level0: &'a [AtomicU64]) -> Self {
         Self {
+            is_full: const { AtomicBool::new(false) },
             level0,
         }
     }
@@ -491,6 +506,8 @@ impl<'a> FreeRegionMap<'a> {
                 word &= !bit;
             }
         }
+
+        self.is_full.swap(true, AcqRel);
         None
     }
 
@@ -512,6 +529,7 @@ impl<'a> FreeRegionMap<'a> {
 
     #[cold]
     pub fn reset(&self) {
+        self.is_full.swap(false, AcqRel);
         for i in 0..self.level0.len() {
             self.level0[i].store(u64::MAX, Relaxed);
         }
