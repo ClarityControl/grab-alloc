@@ -12,6 +12,10 @@ MEMORY_GIB="${MEMORY_GIB:-8}"
 
 RUNNER_MANIFEST="${RUNNER_MANIFEST:-$SCRIPT_DIR/../Cargo.toml}"
 LLFREE_MANIFEST="${LLFREE_MANIFEST:-$SCRIPT_DIR/../../llfree-rs/eval/Cargo.toml}"
+RUNNER_MANIFEST="$(cd -- "$(dirname -- "$RUNNER_MANIFEST")" && pwd)/$(basename -- "$RUNNER_MANIFEST")"
+LLFREE_MANIFEST="$(cd -- "$(dirname -- "$LLFREE_MANIFEST")" && pwd)/$(basename -- "$LLFREE_MANIFEST")"
+RUNNER_ROOT="$(dirname -- "$RUNNER_MANIFEST")"
+LLFREE_ROOT="$(cd -- "$(dirname -- "$LLFREE_MANIFEST")/.." && pwd)"
 
 if (( MAX_THREADS <= 0 || MAX_THREADS > 16 )); then
     echo "MAX_THREADS=$MAX_THREADS must be between 1 and 16" >&2
@@ -54,24 +58,27 @@ run_runner() {
     if [[ -n "$RUNNER_BIN" ]]; then
         "$RUNNER_BIN" "$@"
     else
-        cargo bench --locked --manifest-path "$RUNNER_MANIFEST" --bench runner -- "$@"
+        (cd -- "$RUNNER_ROOT" && cargo +stable bench \
+            --locked --manifest-path "$RUNNER_MANIFEST" --bench runner -- "$@")
     fi
 }
 
 run_llfree() {
-    RUST_LOG="${LLFREE_RUST_LOG:-off}" cargo run \
-        --quiet \
-        --locked \
-        --release \
-        --manifest-path "$LLFREE_MANIFEST" \
-        --bin bench \
-        -- "$@"
+    (cd -- "$LLFREE_ROOT" && \
+        RUST_LOG="${LLFREE_RUST_LOG:-off}" cargo +stable run \
+            --quiet \
+            --locked \
+            --release \
+            --manifest-path "$LLFREE_MANIFEST" \
+            --bin bench \
+            -- "$@")
 }
 
 if [[ -n "$RUNNER_BIN" ]]; then
     RUNNER_MEMORY_GIB=$("$RUNNER_BIN" --print-memory-gib)
 else
-    RUNNER_MEMORY_GIB=$(cargo bench --quiet --locked --manifest-path "$RUNNER_MANIFEST" --bench runner -- --print-memory-gib)
+    RUNNER_MEMORY_GIB=$(cd -- "$RUNNER_ROOT" && cargo +stable bench \
+        --quiet --locked --manifest-path "$RUNNER_MANIFEST" --bench runner -- --print-memory-gib)
 fi
 
 if [[ ! "$MEMORY_GIB" =~ ^[0-9]+$ ]] || (( MEMORY_GIB != RUNNER_MEMORY_GIB )); then

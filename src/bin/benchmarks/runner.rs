@@ -181,7 +181,10 @@ fn parse_list(value: &str) -> Vec<usize> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.as_slice() == ["--print-memory-gib"] {
+    // `cargo bench` appends `--bench` when it launches a harness-free bench.
+    if args.first().map(String::as_str) == Some("--print-memory-gib")
+        && args[1..].iter().all(|arg| arg == "--bench")
+    {
         assert_eq!(
             MEM_SIZE_BYTES % GIB,
             0,
