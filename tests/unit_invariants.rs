@@ -12,7 +12,7 @@ fn order_translation_and_encoding_roundtrip() {
     for raw in 0..=6usize {
         let ord = Order::translate(raw);
         assert_eq!(ord.as_num(), raw, "unexpected as_num for raw order {raw}");
-        assert_eq!(ord.raw(), (1 << raw) - 1);
+        assert_eq!(ord.raw(), (1 << (raw + 1)) - 1);
     }
 
     // Order 9 sentinel

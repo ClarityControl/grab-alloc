@@ -299,12 +299,12 @@ impl<'a> Hoarder<'a> {
             summary0_block &= !((SEARCH_MASK << order_check) as usize);
             order_check += 1;
         }
-
-        if order_check > order.as_num() { 
-            let mask = place_lane_bits(Order::translate(order_check).raw(), lane);
+        
+        if order_check > order.raw().trailing_ones() as usize { 
+            let mask = place_lane_bits(Order::translate(order_check - 1).raw(), lane);
             self.summary.summary1[summary1_idx].0.fetch_or(mask, AcqRel);
         }
-    }
+    }   
 
     #[cold]
     pub fn reset(&self) {

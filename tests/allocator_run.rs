@@ -20,6 +20,8 @@ fn range(idx: AllocationId) -> (usize, usize) {
     let frame_idx = idx.get_frame_id();
     let pages = 1usize << idx.get_order().as_num();
 
+    if idx.get_order().raw() == 0 { panic!("Order completely 0, frame_idx: {frame_idx}, region {region_idx}"); }
+
     let start = region_idx * 512 + frame_idx;
     (start, start + pages)
 }

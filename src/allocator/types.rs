@@ -11,6 +11,17 @@ use core::ops::BitOrAssign;
 /// allocation of size 4 KiB, order 1 represents 8 KiB, all the way
 /// to order 9 representing 2 MiB.
 /// 
+/// Internally, the order is represented as a `u8`. `Order` effectively
+/// encodes the number of contiguous frames of a numeric order into the `u8`,
+/// minus one.
+/// For example:
+/// - Order 0 has 1 frame, and is thus translated into `Order(0)`.
+/// - Order 1 has 2 frames, and is thus translated into `Order(1)`.
+/// - Order 2 has 4 frames, and is thus translated into `Order(3)`.
+/// 
+/// This continues till order 6, which is translated into `Order(63)`,
+/// or `0b11_1111`
+/// 
 /// Internally, the order is represented as a `u8`. Each bit in the `u8`
 /// represents availability of the order at that bit. So, bit 0 represents
 /// availability of order 0, bit 1 represents availability of order 1, and so on.
@@ -42,7 +53,7 @@ impl Order {
     /// order must be between 0-9.
     #[inline(always)]
     pub fn translate(order: usize) -> Self {
-        Self(((1u64 << order.min(8)) - 1) as u8)
+        Self(((1u64 << (order + 1).min(8)) - 1) as u8)
     }
 
     /// Get the order as raw bits.
@@ -55,7 +66,7 @@ impl Order {
     #[inline(always)]
     pub fn as_num(&self) -> usize {
         if self.0 == 0xFF { return 9; }
-        self.0.trailing_ones() as usize
+        (self.0.trailing_ones() as usize).saturating_sub(1)
     }
 
     /// Set the order to `val`.
@@ -156,7 +167,7 @@ impl AllocationId {
     pub fn get_frame_id(&self) -> usize { self.0 & 0x1FF }
 
     #[inline(always)]
-    pub fn set_order(&mut self, order: Order) { self.0 |= (order.raw() as usize) << 9; }
+    pub fn set_order(&mut self, order: Order) { self.0 |= (order.raw() as usize) << FRAME_IDX_SIZE; }
     #[inline(always)]
     pub fn get_order(&self) -> Order { 
         let order = (self.0 >> FRAME_IDX_SIZE) & 0xFF;
