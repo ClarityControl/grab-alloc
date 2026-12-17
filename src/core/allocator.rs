@@ -124,10 +124,11 @@ impl<'a> GrabAlloc<'a> {
     pub fn alloc(&self, order: Order, start: usize) -> Option<AllocationId> {
         // Mask to use in this search
         let mask = (SEARCH_MASK << order.as_num().min(7)) as usize;
+        let total_regions = self.regions.len();
 
         // Summary1 traversal indices
         let s1_start = start / 64;
-        let s1_end = self.regions.len().div_ceil(64);
+        let s1_end = (start + self.config.reserved_space_per_core).div_ceil(64).min(total_regions.div_ceil(64));
 
         let s0_mask = !((1usize << ((start % 8) * 8)) - 1) & mask;
 
@@ -135,9 +136,18 @@ impl<'a> GrabAlloc<'a> {
             self.scan_summary1_block(order, mask, s0_mask, s1_start, s1_end) {
                 return Some(alloc_idx);
             }
+        
+        let antipode = (start + total_regions / 2) % total_regions;
+        let ant_start = antipode / 64;
+        let ant_end = (antipode + self.config.reserved_space_per_core).div_ceil(64).min(total_regions.div_ceil(64));
 
         if let Some(alloc_idx) =
-            self.scan_summary1_block(order, mask, mask, 0, s1_start + 1) {
+            self.scan_summary1_block(order, mask, mask, ant_start, ant_end) {
+                return Some(alloc_idx);
+            }
+
+        if let Some(alloc_idx) =
+            self.scan_summary1_block(order, mask, mask, 0, total_regions.div_ceil(64)) {
                 return Some(alloc_idx);
             }
 
