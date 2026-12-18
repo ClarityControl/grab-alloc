@@ -2,7 +2,8 @@
 name = "grab_alloc"
 version = "0.1.0"
 edition = "2024"
-description = ""
+license = "MIT OR Apache-2.0"
+description = "A fast, no_std page allocator for x86_64"
 include = [
     "Cargo.toml",
     "README.md",
