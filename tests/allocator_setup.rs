@@ -1,6 +1,6 @@
-use grab_alloc::core::{
-    allocator::{GrabConfig, GrabAlloc, GrabMetadata, Handle, PaddedAtomicU64},
-    region::Region2Mb,
+use grab_alloc::{
+    GrabConfig, GrabAlloc, GrabMetadata, Handle, PaddedAtomicU64,
+    Region2Mb,
 };
 
 use core::sync::atomic::{AtomicU64};

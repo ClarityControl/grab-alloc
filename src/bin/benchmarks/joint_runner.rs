@@ -22,11 +22,12 @@ use std::{
     time::Instant,
 };
 
-use grab_alloc::core::{
-    allocator::{GrabAlloc, GrabConfig, GrabMetadata, Handle, PaddedAtomicU64},
-    region::Region2Mb,
-    types::AllocationId,
+use grab_alloc::{
+    GrabAlloc, GrabConfig, GrabMetadata, PaddedAtomicU64, Handle,
+    Region2Mb,
+    AllocationId,
 };
+
 use llfree::{Alloc, Classing, FrameId, Init, LLFree, MetaData, Request};
 
 const GIB: usize = 1024 * 1024 * 1024;

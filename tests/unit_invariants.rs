@@ -1,9 +1,9 @@
 //! tests/unit_invariants.rs
 //! Layer 1: Deterministic unit & boundary tests for Order, AllocationId and Region2Mb.
 
-use grab_alloc::core::{
-    region::Region2Mb,
-    types::{AllocationId, Order},
+use grab_alloc::{
+    Region2Mb,
+    AllocationId, Order,
 };
 
 #[test]

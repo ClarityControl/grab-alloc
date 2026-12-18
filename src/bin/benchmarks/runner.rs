@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicU64};
 use std::sync::{Barrier, OnceLock};
 use std::time::Instant;
 
-use grab_alloc::core::allocator::{
+use grab_alloc::{
     GrabConfig, Handle, GrabAlloc, GrabMetadata, PaddedAtomicU64,
+    Region2Mb,
+    AllocationId,
 };
-use grab_alloc::core::region::Region2Mb;
-use grab_alloc::core::types::AllocationId;
 
 const FRAME_SIZE_BYTES: usize = 4096;
 const GIB: usize = 1024 * 1024 * 1024;

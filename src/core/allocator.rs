@@ -67,6 +67,7 @@ pub struct GrabAlloc<'a> {
 impl<'a> GrabAlloc<'a> {
     pub fn new(metadata: GrabMetadata<'a>, config: GrabConfig) -> Self {
         let regions = metadata.regions;
+        assert!(regions.len().is_multiple_of(64));
 
         let summary = AvailabilitySummary::new(
             metadata.summary0,
