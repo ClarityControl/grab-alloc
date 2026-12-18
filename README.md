@@ -36,6 +36,23 @@ Tests were run with the following configuration:
 
 Tests were run at 8 GiB and 64 GiB, using the default run script.
 
+### Results at a glance (8 GiB)
+
+Get = allocate; put = free. Values are **ns per operation**, median of 20 iteration averages; lower is better. Both allocators use the same runner and release builds.
+
+| Workload | Threads / order | GRAB get / put | LLFree get / put |
+| --- | ---: | ---: | ---: |
+| Bulk · allocate and free a batch | 16 / 0 (4 KiB) | **23 / 7** | 30 / 30 |
+| Repeat · allocate and free one block repeatedly | 16 / 0 (4 KiB) | **30 / 30** | 49 / 49 |
+| Random · randomized cross-thread frees | 16 / 0 (4 KiB) | **23 / 36** | 30 / 86.5 |
+| Steal · reuse holes in another worker's regions | 2 / 0 (4 KiB) | **49 / 8** | 56 / 12 |
+| Repeat · large block reuse | 1 / 9 (2 MiB) | 24 / 24 | **18 / 18** |
+
+| Churn · mixed sizes, 16 threads, 50% live | GRAB | LLFree |
+| --- | ---: | ---: |
+| Churn latency · ns per call, lower is better | **55.5** | 232 |
+| Free 2 MiB regions preserved · % of ideal, higher is better | **82.2%** | 58.1% |
+
 ## License
 
 Licensed under either of
