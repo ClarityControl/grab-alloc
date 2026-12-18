@@ -20,7 +20,7 @@ use core::ops::BitOrAssign;
 /// are considered extremely rare, besides, there is no natural way to fit 10 bits
 /// in a single word without wasting bits and slowing down searches.
 #[repr(transparent)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Order(u8);
 
 
@@ -70,34 +70,6 @@ impl Order {
 impl From<u8> for Order {
     fn from(value: u8) -> Self {
         Order(value)
-    }
-}
-
-impl PartialEq for Order {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl PartialOrd for Order {
-    fn ge(&self, other: &Self) -> bool {
-        self.0 >= other.0
-    }
-
-    fn gt(&self, other: &Self) -> bool {
-        self.0 > other.0
-    }
-
-    fn le(&self, other: &Self) -> bool {
-        self.0 <= other.0
-    }
-
-    fn lt(&self, other: &Self) -> bool {
-        self.0 < other.0
-    }
-
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-        self.0.partial_cmp(&other.0)
     }
 }
 
