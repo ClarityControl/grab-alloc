@@ -25,7 +25,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RUNNER_BIN="${RUNNER_BIN:-}"
 export MEMORY_GIB   # read at build time by the runner (default 8); ignored with RUNNER_BIN
-OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/results64}"
+OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/results}"
 MAX_THREADS="${MAX_THREADS:-16}"
 ITERATIONS="${ITERATIONS:-20}"
 ORDERS="${ORDERS:-0 1 2 3 4 5 6 9}"

@@ -37,7 +37,7 @@ pub struct Order(u8);
 /// Note that all setters on `AllocationId` do not clear existing bits, as such,
 /// any field in `AllocationId` must only be set once.
 #[repr(transparent)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct AllocationId(usize);
 
 impl Order {

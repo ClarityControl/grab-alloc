@@ -39,8 +39,8 @@ impl Region2Mb {
     /// Else, the returned order represents an upper bound on the maximum available order
     /// in this region.
     /// 
-    /// Note that the returned contiguous allocation is not guaranteed to be aligned to a
-    /// specific order.
+    /// Note that the returned contiguous allocation is not guaranteed to be aligned for
+    /// orders 1-5. Orders 6 and 9 are always aligned.
     #[inline(always)]
     pub fn alloc(&self, order: Order) -> (Option<AllocationId>, Order) {
         if order.as_num() > 6 {
@@ -179,7 +179,7 @@ impl Region2Mb {
     /// Free an allocation.
     /// 
     /// Returns an [`Order`] representing the new maximum order available in
-    /// this leaf. If the leaf is fully freed, it can return a higher order
+    /// this node. If the node is fully freed, it can return a higher order
     /// representing the maximum available order in the region.
     /// 
     /// # Preconditions
@@ -198,8 +198,9 @@ impl Region2Mb {
                 node.store(u64::MAX, Release);
             }
 
-            // Prevents a small bug where it is possible for an allocation
+            // Prevents a bug where it is possible for an allocation
             // to miss the updated state. A full store-load barrier is necessary.
+            // Swap only provides this barrier on x86.
             self.state[7].swap(u64::MAX, AcqRel);
             return Order::from(0xFF);
         }

@@ -1,4 +1,4 @@
-//! GrabAlloc.rs
+//! allocator.rs
 use crate::core::{region::Region2Mb, types::{AllocationId, Order}};
 
 use core::sync::atomic::{
@@ -35,11 +35,11 @@ pub struct GrabConfig {
 /// The fields and their required sizes are listed below. Each region
 /// is of size 2 megabytes. `TOTAL_REGIONS` is the total number of regions.
 /// 
-/// | Name         | Type                | Size                 |
-/// |:------------:|:-------------------:|:--------------------:|
-/// | `regions`    | [`Region2Mb`]       | `TOTAL_REGIONS`      |
-/// | `summary0`   | [`PaddedAtomicU64`] | `TOTAL_REGIONS / 8`  |
-/// | `summary1`   | [`PaddedAtomicU64`] | `TOTAL_REGIONS / 64` |
+/// | Name         | Type                | Length                |
+/// |:------------:|:-------------------:|:---------------------:|
+/// | `regions`    | [`Region2Mb`]       | `TOTAL_REGIONS`       |
+/// | `summary0`   | [`PaddedAtomicU64`] | `TOTAL_REGIONS / 8`   |
+/// | `summary1`   | [`PaddedAtomicU64`] | `TOTAL_REGIONS / 64`  |
 pub struct GrabMetadata<'a> {
     pub regions: &'a [Region2Mb],
 
@@ -122,9 +122,7 @@ impl<'a> GrabAlloc<'a> {
         let mask = (SEARCH_MASK << order.as_num().min(7)) as usize;
         let total_regions = self.regions.len();
 
-        // First traversal from start
-        // First traversal indices. We start from the summary1 block containing start
-        // and search till we have searched at least the reserved regions per core.
+        // First traversal from start.
         let s1_start = start / 64;
         let s1_end = (start + self.config.reserved_regions_per_core).div_ceil(64).min(total_regions.div_ceil(64));
 
@@ -335,8 +333,8 @@ pub struct Handle {
     /// The first index of this core's reserved region.
     pub base_region: usize,
 
-    /// The region that was last allocated from.
-    pub last_alloc: usize,
+    // /// The region that was last allocated from.
+    // pub last_alloc: usize,
 }
 
 impl Handle {
@@ -347,9 +345,9 @@ impl Handle {
         let base_region = reserved_space * core_id;
         
         // Ensure the base region is valid, otherwise searches can panic!
-        debug_assert!(base_region < allocator.regions.len());
+        assert!(base_region < allocator.regions.len());
 
-        Self { core_id, allocator, base_region, last_alloc: base_region }
+        Self { core_id, allocator, base_region }
     }
 
     /// Allocate memory of order `order_raw`, where `order_raw` is between 0 to 9,
