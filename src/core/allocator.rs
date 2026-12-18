@@ -269,6 +269,13 @@ impl<'a> GrabAlloc<'a> {
             if check > Order::from(old_order) {
                 let mask = place_lane_bits(check.raw(), region_lane);
                 self.summary.summary0[s0_idx].0.fetch_or(mask, AcqRel);
+
+                // Also reconcile summary1.
+                let s1_idx = s0_idx / 8;
+                let lane = s0_idx % 8;
+                let s1_mask = place_lane_bits(check.raw(), lane);
+
+                self.summary.summary1[s1_idx].0.fetch_or(s1_mask, AcqRel);
             }
 
             s0_block &= s0_block - 1;
