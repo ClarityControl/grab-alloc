@@ -13,8 +13,6 @@ const CPU_COUNT: usize = 16;
 const BYTES_PER_REGION: usize = 2 * 1024 * 1024;
 const TOTAL_REGIONS: usize = MEM_SIZE_BYTES / BYTES_PER_REGION;
 
-const MIN_REGIONS_HELD: usize = 8;
-
 fn range(idx: AllocationId) -> (usize, usize) {
     let region_idx = idx.get_region_idx();
     let frame_idx = idx.get_frame_id();
@@ -31,7 +29,7 @@ fn random_model() {
     let mut rng = 0x2545_F491_4F6C_DD1Du64;
     const NUM_FRAMES: usize = TOTAL_REGIONS * 512;
     let mut next = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
-    let mut allocator = TestAllocator::new(MEM_SIZE_BYTES, CPU_COUNT, MIN_REGIONS_HELD);
+    let mut allocator = TestAllocator::new(MEM_SIZE_BYTES, CPU_COUNT);
 
     for _ in 0..3000 {
         allocator.allocator.reset();
@@ -77,7 +75,7 @@ fn random_model() {
 
 #[test]
 fn allocate_full_memory() {
-    let mut allocator = TestAllocator::new(MEM_SIZE_BYTES, CPU_COUNT, MIN_REGIONS_HELD);
+    let mut allocator = TestAllocator::new(MEM_SIZE_BYTES, CPU_COUNT);
 
     let orders = vec![0, 1, 2, 3, 4, 5, 6, 9];
     for order in orders {

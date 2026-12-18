@@ -30,7 +30,7 @@ fn parallel_mixed_orders_and_cross_handle_frees() {
     const ROUNDS: usize = 8;
     const ORDERS: [usize; 7] = [0, 1, 2, 6, 7, 8, 9];
 
-    let mut test_allocator = TestAllocator::new(REGIONS * REGION_BYTES, THREADS, 2);
+    let mut test_allocator = TestAllocator::new(REGIONS * REGION_BYTES, THREADS);
     let slots: Vec<Mutex<Vec<AllocationId>>> =
         (0..THREADS).map(|_| Mutex::new(Vec::new())).collect();
     let barrier = Barrier::new(THREADS);
@@ -89,7 +89,7 @@ fn parallel_mixed_orders_and_cross_handle_frees() {
 #[test]
 fn parallel_page_allocations_are_unique_and_reusable() {
     const PER_THREAD: usize = 1024;
-    let mut test_allocator = TestAllocator::new(REGIONS * REGION_BYTES, THREADS, 2);
+    let mut test_allocator = TestAllocator::new(REGIONS * REGION_BYTES, THREADS);
     let slots: Vec<Mutex<Vec<AllocationId>>> = (0..THREADS)
         .map(|_| Mutex::new(Vec::with_capacity(PER_THREAD)))
         .collect();

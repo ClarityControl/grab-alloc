@@ -76,8 +76,7 @@ fn grab() -> &'static GrabAlloc<'static> {
             GrabConfig {
                 page_count: CAPACITY / PAGE,
                 cpu_count: cpus(),
-                min_regions_held: 8,
-                reserved_space_per_core: REGIONS / cpus(),
+                reserved_regions_per_core: REGIONS / cpus(),
             },
         )
     })

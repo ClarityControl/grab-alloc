@@ -2,8 +2,8 @@
 use crate::core::{region::Region2Mb, types::{AllocationId, Order}};
 
 use core::sync::atomic::{
-        AtomicBool, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release},
-    };
+    AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
 
 /// The size of a 4 KiB page in bytes.
 pub const PAGE_SIZE_BYTES: usize = 4096;
@@ -23,12 +23,9 @@ pub struct GrabConfig {
     /// The total number of cores on the machine.
     pub cpu_count: usize,
 
-    /// The minimum number of regions that each [`Handle`] starts out with.
-    pub min_regions_held: usize,
-
     /// The size of the space that is initially considered reserved for a core,
     /// measured in regions. A core will always try to allocate from here first.
-    pub reserved_space_per_core: usize,
+    pub reserved_regions_per_core: usize,
 }
 
 /// Metadata for the allocator. These are blocks of memory that must
@@ -36,17 +33,13 @@ pub struct GrabConfig {
 /// off appropriately.
 /// 
 /// The fields and their required sizes are listed below. Each region
-/// is of size 2 megabytes. `TOTAL_REGIONS` is the total number of regions,
-/// and `CPU_COUNT` is the number of cores.
+/// is of size 2 megabytes. `TOTAL_REGIONS` is the total number of regions.
 /// 
 /// | Name         | Type                | Size                 |
 /// |:------------:|:-------------------:|:--------------------:|
 /// | `regions`    | [`Region2Mb`]       | `TOTAL_REGIONS`      |
 /// | `summary0`   | [`PaddedAtomicU64`] | `TOTAL_REGIONS / 8`  |
 /// | `summary1`   | [`PaddedAtomicU64`] | `TOTAL_REGIONS / 64` |
-/// | `level0`     | [`AtomicU64`]       | `TOTAL_REGIONS / 64` |
-/// | `owner`      | [`AtomicU16`]       | `TOTAL_REGIONS`      |
-/// | `range`      | [[`AtomicU64`]; 2]  | `CPU_COUNT`          |
 pub struct GrabMetadata<'a> {
     pub regions: &'a [Region2Mb],
 
@@ -54,12 +47,21 @@ pub struct GrabMetadata<'a> {
     pub summary1: &'a [PaddedAtomicU64],
 }
 
-/// The main allocator.
+/// The core GRAB allocator.
+/// 
+/// GRAB (Granular Region Allocation with Bitmasks) is a page allocator
+/// that is built for speed and efficiency.
+#[repr(align(64))]
 pub struct GrabAlloc<'a> {
-    /// An array of the regions, representing the actual memory itself.
+    /// An array of the 2mb [regions](crate::core::region::Region2Mb),
+    /// representing the actual memory itself.
     regions: &'a [Region2Mb],
-    config: GrabConfig,
+
+    /// A summary of the available regions, indicating if an order is
+    /// possibly available at a region.
     summary: AvailabilitySummary<'a>,
+
+    config: GrabConfig,
 }
 
 impl<'a> GrabAlloc<'a> {
@@ -78,120 +80,138 @@ impl<'a> GrabAlloc<'a> {
         }
     }
 
-    #[cold]
-    pub fn init_core_regions(&self, core_id: usize, base_region: &mut usize) {
-        let reserved_space = self.config.reserved_space_per_core;
-        let first_region = reserved_space * core_id;
-        *base_region = first_region;
-    }
-
-    #[inline(always)]
-    pub fn try_alloc(&self, idx: usize, order: Order) -> Option<AllocationId> {
-        let (alloc_idx, _) = self.regions[idx].alloc(order);
-        if let Some(mut alloc_idx) = alloc_idx {
-            if order.as_num() == 9 {
-                let mask = !byte_lane_mask(idx % 8);
-                self.summary.summary0[idx / 8].0.fetch_and(mask, AcqRel);
-            }
-            alloc_idx.set_region_id(idx);
-            return Some(alloc_idx);
-        }
-        None
-    }
-
+    /// Free an allocation.
+    /// 
+    /// # Safety
+    /// Note that this method DOES NOT guard against double frees or invalid
+    /// allocation IDs. The responsibility of preventing double frees is deferred
+    /// to the virtual memory manager, and this function assumes that the [`AllocationId`]
+    /// passed to it is completely valid and has not been modified. Ensuring this is
+    /// the responsibility of the caller.
     #[inline(always)]
     pub fn free(&self, idx: AllocationId) {
         let region_idx = idx.get_region_idx();
-
         let order = self.regions[region_idx].free(idx).raw() as u64;
 
+        // Calculate summary0 block and idx.
         let summary0_block = region_idx / 8;
         let summary0_idx = (region_idx % 8) * 8;
         let summary0_mask = order << summary0_idx;
 
-        let summary1_block = region_idx / 64;
-        let summary1_idx = (summary0_block % 8) * 8;
-        let summary1_mask = order << summary1_idx;
-
         let current = self.summary.summary0[summary0_block].0.load(Acquire);
         if current & (0xFFu64 << summary0_idx) < summary0_mask {
             self.summary.summary0[summary0_block].0.fetch_or(summary0_mask, Release);
+
+            // Calculate summary1 block and idx.
+            let summary1_block = region_idx / 64;
+            let summary1_idx = (summary0_block % 8) * 8;
+            let summary1_mask = order << summary1_idx;
             self.summary.summary1[summary1_block].0.fetch_or(summary1_mask, Release);
         }
     }
 
+    /// Try to allocate an order `order`, starting from region `start`.
+    /// 
+    /// # Arguments
+    /// - `order`: The requested order of the allocation.
+    /// - `start`: The index of the starting region.
     #[inline(always)]
     pub fn alloc(&self, order: Order, start: usize) -> Option<AllocationId> {
         // Mask to use in this search
         let mask = (SEARCH_MASK << order.as_num().min(7)) as usize;
         let total_regions = self.regions.len();
 
-        // Summary1 traversal indices
-        let s1_start = start / 64;
-        let s1_end = (start + self.config.reserved_space_per_core).div_ceil(64).min(total_regions.div_ceil(64));
-
+        // Masks out all summary0 words in the summary1 block that belong to regions
+        // with index below start.
         let s0_mask = !((1usize << ((start % 8) * 8)) - 1) & mask;
 
+        // First traversal from start
+        // First traversal indices. We start from the summary1 block containing start
+        // and search till we have searched at least the reserved regions per core.
+        let s1_start = start / 64;
+        let s1_end = (start + self.config.reserved_regions_per_core).div_ceil(64).min(total_regions.div_ceil(64));
+
         if let Some(alloc_idx) = 
-            self.scan_summary1_block(order, mask, s0_mask, s1_start, s1_end) {
+            self.scan_summary1(order, mask, s0_mask, s1_start, s1_end) {
                 return Some(alloc_idx);
             }
         
+        // Second traversal from antipode
+        // Calculate the antipode of the start region, and the start and end
+        // for the traversal.
         let antipode = (start + total_regions / 2) % total_regions;
         let ant_start = antipode / 64;
-        let ant_end = (antipode + self.config.reserved_space_per_core).div_ceil(64).min(total_regions.div_ceil(64));
-
+        let ant_end = (antipode + self.config.reserved_regions_per_core).div_ceil(64).min(total_regions.div_ceil(64));
+        
         if let Some(alloc_idx) =
-            self.scan_summary1_block(order, mask, mask, ant_start, ant_end) {
+            self.scan_summary1(order, mask, mask, ant_start, ant_end) {
                 return Some(alloc_idx);
             }
 
+        // Final traversal, covering the entire memory region.
         if let Some(alloc_idx) =
-            self.scan_summary1_block(order, mask, mask, 0, total_regions.div_ceil(64)) {
+            self.scan_summary1(order, mask, mask, 0, total_regions.div_ceil(64)) {
                 return Some(alloc_idx);
             }
 
         None
     }
 
+    /// Helper to scan `summary1` from `s1_start` to `s1_end`.
     #[inline]
-    fn scan_summary1_block(&self,
+    fn scan_summary1(&self,
         order: Order,
         mask: usize,
         mut s0_mask: usize,
         s1_start: usize,
         s1_end: usize) -> Option<AllocationId> {
-        for (idx, s1_atomic) in self.summary.summary1[s1_start..s1_end].iter().enumerate() {
+        for (idx, s1_atomic) in self.summary
+            .summary1[s1_start..s1_end]
+            .iter()
+            .enumerate() 
+        {
+            // Get the idx of the current block.
             let s1_idx = idx + s1_start;
+
+            // Load the summary1 block and mask it to count only those words with
+            // the required order
+            // These words lead to summary0.
             let mut s1_block = s1_atomic.0.load(Acquire) & mask as u64;
 
+            // Loop until there is no word with the required order.
             while s1_block != 0 {
+                // The next lane (byte) to be searched.
                 let lane = (s1_block.trailing_zeros() / 8) as usize;
 
+                // Get the summary0 block corresponding to this lane.
                 let s0_idx = s1_idx * 8 + lane;
-
                 let s0_block = self.summary.load_summary0(s0_idx, s0_mask);
-                let alloc_idx = self.scan_summary0_block(order, s0_idx, s0_block);
 
+                // Scan the summary0 block. If allocation was successful, return.
+                let alloc_idx = self.scan_summary0_block(order, s0_idx, s0_block);
                 if alloc_idx.is_some() { return alloc_idx; }
 
-                let word = self.summary.summary1[s1_idx].0.load(Acquire);
+                // If allocation was unsuccessful, this lane was stale high or taken by other cores.
+                // We reload the block and recalculate the current order of the lane in summary1.
+                let word = self.summary.load_summary1(s1_idx, usize::MAX);
                 let current_order = ((word >> (lane * 8)) as u8).trailing_ones() as usize;
-
-                let mut s0_block = self.summary.load_summary0(s0_idx, usize::MAX);
+                let s0_block = self.summary.load_summary0(s0_idx, usize::MAX);
                 
-                let mut new_order = 0usize;
-                while s0_block != 0 {
-                    s0_block &= !((SEARCH_MASK << new_order) as usize);
-                    new_order += 1;
-                }
+                // Calculate the order of the s1 lane by checking the maximum order
+                // in its corresponding s0 block.
+                let new_order = self.summary0_max_order(s0_block);
 
+                // Only update if new_order is less than the current order.
+                // If it is equal, we RMW for nothing, if it is higher, we end up
+                // writing a stale high summary.
                 if new_order < current_order {
                     let new_order = if new_order == 0 { Order::from(0) } else { Order::translate(new_order - 1) };
                     let new_order_mask = !byte_lane_mask(lane) | place_lane_bits(new_order.raw(), lane);
                     self.summary.summary1[s1_idx].0.fetch_and(new_order_mask, AcqRel);                        
                     let s0_block = self.summary.load_summary0(s0_idx, usize::MAX);
 
+                    // If a concurrent free occurs, we may have driven the summary stale low.
+                    // Reconcile it if that is the case.
                     self.reconcile_summary1(
                         s1_idx,
                         s0_block,
@@ -200,6 +220,7 @@ impl<'a> GrabAlloc<'a> {
                     );
                 }
 
+                // Remove the lowest set one from s1_block.
                 s1_block &= s1_block - 1;
                 s0_mask = mask;
             }
@@ -208,13 +229,15 @@ impl<'a> GrabAlloc<'a> {
         None
     }
 
+    /// Helper to scan a `summary0` block.
     #[inline(always)]
     fn scan_summary0_block(
         &self, 
         order: Order,
         s0_idx: usize,
         mut s0_block: usize,
-    ) -> Option<AllocationId> {        
+    ) -> Option<AllocationId> {
+        // Loop until all valid regions in this summary0 block have been checked.
         while s0_block != 0 {
             // Calculate the lane and idx of each region in the block.
             let region_lane = (s0_block.trailing_zeros() / 8) as usize;
@@ -225,6 +248,8 @@ impl<'a> GrabAlloc<'a> {
 
             // If allocation was successful, add the region id and return.
             if let Some(mut alloc_idx) = alloc_idx {
+                // If the allocation was of order 9, update the summary.
+                // There can be no free here.
                 if order.as_num() == 9 {
                     let mask = !byte_lane_mask(region_lane);
                     self.summary.summary0[s0_idx].0.fetch_and(mask, AcqRel);
@@ -253,25 +278,34 @@ impl<'a> GrabAlloc<'a> {
         None
     }
 
+    /// Helper to double-check a summary1 update and ensure it does not go stale-low.
     #[inline(always)]
     fn reconcile_summary1(
         &self,
-        summary1_idx: usize,
-        mut summary0_block: usize,
+        s1_idx: usize,
+        s0_block: usize,
         order: Order,
         lane: usize
     ) {
-        let mut order_check = 0usize;
-        while summary0_block != 0 {
-            summary0_block &= !((SEARCH_MASK << order_check) as usize);
-            order_check += 1;
-        }
-        
-        if order_check > order.raw().trailing_ones() as usize { 
+        let order_check = self.summary0_max_order(s0_block);        
+        if order_check > order.raw().trailing_ones() as usize {
             let mask = place_lane_bits(Order::translate(order_check - 1).raw(), lane);
-            self.summary.summary1[summary1_idx].0.fetch_or(mask, AcqRel);
+            self.summary.summary1[s1_idx].0.fetch_or(mask, AcqRel);
         }
     }   
+
+    #[inline(always)]
+    fn summary0_max_order(&self, mut s0_block: usize) -> usize {
+        // Calculate the order of the s1 lane by checking the maximum order
+        // in its corresponding s0 block.
+        let mut order = 0usize;
+        while s0_block != 0 {
+            s0_block &= !((SEARCH_MASK << order) as usize);
+            order += 1;
+        }
+
+        order
+    }
 
     #[cold]
     pub fn reset(&self) {
@@ -288,11 +322,14 @@ impl<'a> GrabAlloc<'a> {
 pub struct Handle {
     /// The ID of the core owned by this handle.
     pub core_id: usize,
+
     /// A reference to the actual allocator.
     allocator: &'static GrabAlloc<'static>,
 
+    /// The first index of this core's reserved region.
     pub base_region: usize,
 
+    /// The region that was last allocated from.
     pub last_alloc: usize,
 }
 
@@ -301,8 +338,8 @@ impl Handle {
     /// initialization.
     #[allow(clippy::new_without_default)]
     pub fn new(core_id: usize, allocator: &'static GrabAlloc<'static>) -> Self {
-        let mut base_region = 0;
-        allocator.init_core_regions(core_id, &mut base_region);
+        let reserved_space = allocator.config.reserved_regions_per_core;
+        let base_region = reserved_space * core_id;
         Self { core_id, allocator, base_region, last_alloc: base_region }
     }
 
@@ -352,7 +389,6 @@ pub struct AvailabilitySummary<'a> {
 }
 
 impl<'a> AvailabilitySummary<'a> {
-    #[allow(clippy::new_without_default)]
     #[cold]
     pub const fn new(summary0: &'a [PaddedAtomicU64], summary1: &'a [PaddedAtomicU64]) -> Self {
         Self { summary0, summary1 }
@@ -382,81 +418,6 @@ impl<'a> AvailabilitySummary<'a> {
         }
     } 
 }
-
-/// A bitmap that tracks free regions in memory.
-#[repr(C, align(64))]
-pub struct FreeRegionMap<'a> {
-    pub is_full: AtomicBool,
-    pub level0: &'a [AtomicU64],
-}
-
-impl<'a> FreeRegionMap<'a> {
-    #[allow(clippy::new_without_default)]
-    pub const fn new(level0: &'a [AtomicU64]) -> Self {
-        Self {
-            is_full: const { AtomicBool::new(false) },
-            level0,
-        }
-    }
-
-    pub fn find_and_alloc_region(&self, core_id: usize, reserved_space: usize) -> Option<usize> {
-        let start_region = core_id * reserved_space;
-        let start = start_region / 64;
-        
-        for(i, word_atomic) in self.level0[start..].iter().enumerate() {
-            let mut word = word_atomic.load(Relaxed);
-            while word != 0 {
-                let idx = word.trailing_zeros() as usize;
-                let bit = 1u64 << idx;
-                let prev_state = word_atomic.fetch_and(!bit, Acquire);
-                if prev_state & bit != 0 {
-                    return Some((start + i) * 64 + idx);
-                }
-                word &= !bit;
-            }
-        }
-
-        for(i, word_atomic) in self.level0[0..start].iter().enumerate() {
-            let mut word = word_atomic.load(Relaxed);
-            while word != 0 {
-                let idx = word.trailing_zeros() as usize;
-                let bit = 1u64 << idx;
-                let prev_state = word_atomic.fetch_and(!bit, Acquire);
-                if prev_state & bit != 0 {
-                    return Some(i * 64 + idx);
-                }
-                word &= !bit;
-            }
-        }
-
-        self.is_full.swap(true, AcqRel);
-        None
-    }
-
-    #[inline(always)]
-    pub fn free_region(&self, region_idx: usize) {
-        let level0_bit_idx = region_idx % 64;
-        let level0_idx = region_idx / 64;
-
-        self.level0[level0_idx].fetch_or(1 << level0_bit_idx, Release);
-    }
-
-    #[inline(always)]
-    pub fn alloc_region(&self, region_idx: usize) {
-        let level0_bit_idx = region_idx % 64;
-        let level0_idx = region_idx / 64;
-
-        self.level0[level0_idx].fetch_and(!(1 << level0_bit_idx), Release);
-    }
-
-    #[cold]
-    pub fn reset(&self) {
-        self.is_full.swap(false, AcqRel);
-        for i in 0..self.level0.len() {
-            self.level0[i].store(u64::MAX, Relaxed);
-        }
-    }
-}   
 
 /// A helper to get a mask for all bytes in the lane `lane`, ranging from [0..8).
 #[inline(always)]

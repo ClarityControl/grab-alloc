@@ -20,8 +20,7 @@ const CPU_COUNT: usize = 16;
 const BYTES_PER_REGION: usize = 2 * 1024 * 1024;
 const TOTAL_REGIONS: usize = MEM_SIZE_BYTES / BYTES_PER_REGION;
 
-const MIN_REGIONS_HELD: usize = 8;
-const RESERVED_SPACE_PER_CORE: usize = TOTAL_REGIONS / CPU_COUNT;
+const RESERVED_REGIONS_PER_CORE: usize = TOTAL_REGIONS / CPU_COUNT;
 const MAX_SUPPORTED_ORDER: usize = 9;
 
 static REGIONS: [Region2Mb; TOTAL_REGIONS] =
@@ -44,8 +43,7 @@ fn allocator() -> &'static GrabAlloc<'static> {
         let config: GrabConfig = GrabConfig {
             page_count: MEM_SIZE_BYTES / FRAME_SIZE_BYTES,
             cpu_count: CPU_COUNT,
-            min_regions_held: MIN_REGIONS_HELD,
-            reserved_space_per_core: RESERVED_SPACE_PER_CORE,
+            reserved_regions_per_core: RESERVED_REGIONS_PER_CORE,
         };
         GrabAlloc::new(metadata, config)
     })

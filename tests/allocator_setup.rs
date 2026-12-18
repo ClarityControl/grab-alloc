@@ -7,17 +7,15 @@ use core::sync::atomic::{AtomicU64};
 
 pub struct TestAllocator {
     pub allocator: &'static GrabAlloc<'static>,
-    num_regions: usize,
-    cpu_count: usize,
 }
 
 impl TestAllocator {
-    pub fn new(mem_size_bytes: usize, cpu_count: usize, min_regions_held: usize) -> Self {
+    pub fn new(mem_size_bytes: usize, cpu_count: usize) -> Self {
         const FRAME_SIZE_BYTES: usize = 4096;
         const BYTES_PER_REGION: usize = 2 * 1024 * 1024;
 
         let num_regions = mem_size_bytes / BYTES_PER_REGION;
-        let reserved_space_per_core = num_regions / cpu_count;
+        let reserved_regions_per_core = num_regions / cpu_count;
 
         let regions: &'static mut [Region2Mb] =
             Box::leak(
@@ -48,8 +46,7 @@ impl TestAllocator {
         let config = GrabConfig {
             page_count: mem_size_bytes / FRAME_SIZE_BYTES,
             cpu_count,
-            min_regions_held,
-            reserved_space_per_core,
+            reserved_regions_per_core,
         };
 
         let allocator: &'static GrabAlloc<'static> =
@@ -57,8 +54,6 @@ impl TestAllocator {
 
         Self {
             allocator,
-            num_regions,
-            cpu_count,
         }
     }
 
