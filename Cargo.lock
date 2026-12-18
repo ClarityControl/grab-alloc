@@ -101,12 +101,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "grab_alloc"
+name = "grab-bench"
 version = "0.1.0"
 dependencies = [
+ "grab_alloc",
  "libc",
  "llfree",
 ]
+
+[[package]]
+name = "grab_alloc"
+version = "0.1.0"
 
 [[package]]
 name = "is_terminal_polyfill"

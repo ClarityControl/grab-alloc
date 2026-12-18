@@ -2,22 +2,21 @@
 name = "grab_alloc"
 version = "0.1.0"
 edition = "2024"
+description = ""
+include = [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE*",
+    "src/lib.rs",
+    "src/core/**",
+    "tests/**",
+]
 
 [lib]
 name = "grab_alloc"
 
-[[bench]]
-name = "runner"
-harness = false
-path = "src/bin/benchmarks/runner.rs"
-
-[[bin]]
-name = "joint-runner"
-path = "src/bin/benchmarks/joint_runner.rs"
-
-[dependencies]
-libc = "0.2"
-llfree = { path = "../llfree-rs/core", features = ["std"] }
+[workspace]
+members = [".", "bench"]
 
 [profile.release]
 opt-level = 3

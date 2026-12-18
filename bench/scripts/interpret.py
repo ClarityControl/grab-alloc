@@ -135,7 +135,11 @@ def summarize_churn(rows: list[dict]) -> list[dict]:
     for (profile, threads, live_target_pct, allocator), samples in sorted(grouped.items()):
         item = {"profile": profile, "threads": threads, "live_target_pct": live_target_pct,
                 "allocator": allocator, "iterations": len(samples)}
-        item.update({metric: statistics.median(r[metric] for r in samples) for metric in metrics})
+        for metric in metrics:
+            # Ratios like extract9 are undefined (nan) when nothing was free. Median over
+            # the defined samples, and report "undefined" unless at least half are defined.
+            vals = [r[metric] for r in samples if r[metric] == r[metric]]
+            item[metric] = statistics.median(vals) if len(vals) * 2 >= len(samples) else float("nan")
         item["memory_gib"] = statistics.median(r["memory_gib"] for r in samples)
         item["source_files"] = ";".join(sorted({r["source"] for r in samples}))
         result.append(item)
@@ -150,6 +154,9 @@ def summarize(rows: list[dict]) -> list[dict]:
 
     summary = []
     for (workload, allocator, threads, order), samples in sorted(grouped.items()):
+        sizes = {r["memory_gib"] for r in samples}
+        if len(sizes) > 1:
+            print(f"Note: {workload}/{allocator}/{threads}/{order} mixes memory sizes {sorted(sizes)} GiB; use one folder per size")
         summary.append(
             {
                 "workload": workload,
@@ -241,7 +248,7 @@ function render(){
  $("legend").innerHTML=allocators.map((a,i)=>`<span><i class="dot" style="background:${COLORS[i%COLORS.length]}"></i>${a}</span>`).join("");
  const memories=[...new Set(rows.map(r=>r.memory_gib))];
  const parity=memories.length>1?`Memory mismatch: ${memories.map(m=>fmt(m)+" GiB").join(" and ")}.`:"Managed memory sizes match across the selected allocator results.";
- const meaning={claim_pressure:"Workers allocate 90% of capacity; active workers are capped at 8 so each exceeds its 512 MiB reserved range and claims additional regions. This case uses the selected allocation order.",steal_pressure:"The setup fills every region, leaves one free allocation of the selected order per region, then times a second worker allocating those blocks through the steal fallback.",fragmentation:"The setup frees alternating runs shorter than the selected allocation order, then probes that order. Order 0 is a control: free pages remain allocatable; orders 1–6 and 9 should fail probes despite free space. Get latency is averaged across all 4096 probes, so these rows measure repeated unsuccessful-search cost. For order 9, setup and probes use LLFree's huge-frame class.",needle:"The setup fills memory using the target LLFree class, leaves every sixteenth aligned block fully free, and frees only half of every other block. Successful allocations must come from those needles. Failed allocs counts needles missed; get is average successful probe latency, and put is average latency for 256 probes after exhaustion. This workload supports orders 6 and 9 and uses one worker."};
+ const meaning={claim_pressure:"Workers allocate 90% of capacity; active workers are capped (WORKERS, default 8) so each exceeds its reserved slab (capacity ÷ CPUS) and claims additional regions. This case uses the selected allocation order.",steal_pressure:"The setup fills every region, leaves one free allocation of the selected order per region, then times a second worker allocating those blocks through the steal fallback.",fragmentation:"The setup frees alternating runs shorter than the selected allocation order, then probes that order. Order 0 is a control: free pages remain allocatable; orders 1–6 and 9 should fail probes despite free space. Get latency is averaged across all probes (one per region), so these rows measure repeated unsuccessful-search cost. For order 9, setup and probes use LLFree's huge-frame class.",needle:"The setup fills memory using the target LLFree class, leaves every sixteenth aligned block fully free, and frees only half of every other block. Successful allocations must come from those needles. Failed allocs counts needles missed; get is average successful probe latency, and put is average latency for 256 probes after exhaustion. This workload supports orders 6 and 9 and uses one worker."};
  $("parity-warning").textContent=`${parity} ${meaning[workload]||""}`;
  const ordered=rows.slice().sort((a,b)=>a.threads-b.threads||a.allocator.localeCompare(b.allocator));
  $("table").innerHTML=ordered.map(r=>`<tr><td>${escapeHtml(r.allocator)}</td><td>${r.threads}</td><td>${r.order}</td><td>${fmt(r.memory_gib)}</td><td>${r.iterations}</td><td>${fmt(r.get_avg_median_ns)}</td><td>${fmt(r.get_avg_min_ns)}–${fmt(r.get_avg_max_ns)}</td><td>${fmt(r.put_avg_median_ns)}</td><td>${fmt(r.put_avg_min_ns)}–${fmt(r.put_avg_max_ns)}</td><td>${r.allocs_per_worker}</td><td>${r.failed_allocs}</td><td>${fmt(r.live_bytes)}</td></tr>`).join("");

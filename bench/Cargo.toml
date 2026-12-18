@@ -1,0 +1,14 @@
+[package]
+name = "grab-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+grab_alloc = { path = ".." }
+libc = "0.2"
+llfree = { path = "../../llfree-rs/core", features = ["std"] }
+
+[[bin]]
+name = "runner"
+path = "src/bin/runner.rs"

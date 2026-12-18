@@ -1,8 +1,8 @@
 /target
 
-/scripts/results
-/scripts/*.html
-/scripts/*.csv
-/scripts/__pycache__
+/bench/scripts/results*
+/bench/scripts/*.html
+/bench/scripts/*.csv
+/bench/scripts/__pycache__
 
 /.VSCode*

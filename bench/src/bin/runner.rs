@@ -1,7 +1,15 @@
-//! Shared pressure, fragmentation and aging workloads for GRAB and LLFree.
-//! Both implementations are called through the same trait object in the timed loops.
+//! GRAB vs LLFree benchmark runner: one binary, every workload, both allocators.
 //!
-//! Workloads:
+//! Both allocators are driven through the same `WorkerAlloc` trait object with `#[inline(never)]`
+//! calls in every timed loop, so call overhead is identical for both.
+//!
+//! Scaling workloads (per-thread ns per operation, averaged over threads):
+//! - `bulk`: every thread allocates a batch, then frees it. Repeated `2^order` times.
+//! - `repeat`: every thread holds a warm-up batch, then allocates and frees one block in a loop.
+//! - `rand`: bulk, but the blocks are shuffled between threads before they are freed, so every
+//!   free is a cross-thread free.
+//!
+//! Pressure, failure and aging workloads:
 //! - `claim_pressure`: workers allocate 90% of capacity; reports how many allocations landed
 //!   outside the worker's nominal slab (`capacity / CPUS`) on stderr.
 //! - `steal_pressure`: one worker fills memory, frees one block per region, a second worker
@@ -12,11 +20,24 @@
 //! - `needle`: find the only free aligned blocks in a sea of partially free ones.
 //! - `churn`: aging workload with ground-truth fragmentation metrics (see `run_churn`).
 //!
-//! Environment: `THREADS` (default 4), `CPUS` (core count handed to GRAB and LLFree, default
-//! `CORES`), `WORKERS` (claim_pressure worker cap, default 8).
+//! Usage:
+//!   runner --workload <bulk|repeat|rand|claim_pressure|steal_pressure|fragmentation|needle>
+//!          --threads N[,N...] --orders N[,N...] --iterations N --outfile PATH [--max-threads N]
+//!   runner --workload churn --threads N[,N...] --iterations N --outfile PATH
+//!          [--live 25,50,75] [--profiles small,mixed,thp] [--churn 4]
+//!
+//! `--threads` is a list for bulk, repeat, rand, claim_pressure and churn (one run per entry).
+//! steal_pressure always uses 2 threads, needle and fragmentation 1. `--max-threads` (default:
+//! the largest `--threads` entry) sets the per-thread share of the scaling workloads: each
+//! thread handles `capacity / max-threads / 2`, so the full sweep never exceeds half of memory.
+//!
+//! Environment: `CPUS` (core count handed to GRAB and LLFree, default `CORES`),
+//! `WORKERS` (claim_pressure worker cap, default 8).
 
 use std::{
+    cell::UnsafeCell,
     fs::File,
+    hint::black_box,
     io::{BufWriter, Write},
     sync::{Arc, Barrier, OnceLock},
     time::Instant,
@@ -31,7 +52,26 @@ use grab_alloc::{
 use llfree::{Alloc, Classing, FrameId, Init, LLFree, MetaData, Request};
 
 const GIB: usize = 1024 * 1024 * 1024;
-const CAPACITY: usize = 8 * GIB;
+/// Memory size in GiB, fixed at build time (the metadata arrays are statics sized from it).
+/// Build with `MEMORY_GIB=32 cargo run --release ...`; default 8. Must be a multiple of 1
+/// (so regions stay a multiple of 64 = 128 MiB granularity).
+const MEMORY_GIB: usize = match option_env!("MEMORY_GIB") {
+    None => 8,
+    Some(s) => {
+        let b = s.as_bytes();
+        let mut v = 0usize;
+        let mut i = 0;
+        assert!(!b.is_empty(), "MEMORY_GIB is empty");
+        while i < b.len() {
+            assert!(b[i].is_ascii_digit(), "MEMORY_GIB must be a whole number");
+            v = v * 10 + (b[i] - b'0') as usize;
+            i += 1;
+        }
+        assert!(v >= 1, "MEMORY_GIB must be at least 1");
+        v
+    }
+};
+const CAPACITY: usize = MEMORY_GIB * GIB;
 const PAGE: usize = 4096;
 const SLOTS: usize = CAPACITY / PAGE;
 const REGIONS: usize = CAPACITY / (2 * 1024 * 1024);
@@ -231,6 +271,205 @@ struct ResultRow {
     successes: usize,
     failed: usize,
     live_bytes: usize,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scaling workloads: bulk, repeat, rand.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Scaling {
+    Bulk,
+    Repeat,
+    Rand,
+}
+impl Scaling {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Bulk => "bulk",
+            Self::Repeat => "repeat",
+            Self::Rand => "rand",
+        }
+    }
+}
+
+/// (ns per get, ns per put) for one thread.
+type PerOp = (u128, u128);
+
+struct SharedSlots(Box<[UnsafeCell<Id>]>);
+// SAFETY: each worker writes and reads only its own range. Barriers separate the allocation
+// writes, the shuffle (done by one thread) and the free reads.
+unsafe impl Sync for SharedSlots {}
+impl SharedSlots {
+    fn new(size: usize) -> Self {
+        Self(
+            (0..size)
+                .map(|_| UnsafeCell::new(Id::Grab(AllocationId::new())))
+                .collect(),
+        )
+    }
+    fn get(&self, i: usize) -> Id {
+        unsafe { *self.0[i].get() }
+    }
+    fn set(&self, i: usize, id: Id) {
+        unsafe { *self.0[i].get() = id }
+    }
+    fn swap(&self, a: usize, b: usize) {
+        unsafe { std::ptr::swap(self.0[a].get(), self.0[b].get()) }
+    }
+}
+
+/// The WyRand generator and forward shuffle used by LLFree's own eval harness.
+struct WyRand(u64);
+impl WyRand {
+    fn generate(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0xa076_1d64_78bd_642f);
+        let product = (self.0 as u128).wrapping_mul((self.0 ^ 0xe703_7ed1_a0b4_28db) as u128);
+        (product.wrapping_shr(64) ^ product) as u64
+    }
+    fn shuffle(&mut self, slots: &SharedSlots, len: usize) {
+        for i in 0..len.saturating_sub(1) {
+            let j = i + (self.generate() % (len - i) as u64) as usize;
+            slots.swap(i, j);
+        }
+    }
+}
+
+fn bulk_worker(
+    w: &mut dyn WorkerAlloc,
+    order: usize,
+    allocs: usize,
+    reps: usize,
+    barrier: &Barrier,
+) -> PerOp {
+    let mut ids = Vec::with_capacity(allocs);
+    let (mut get_ns, mut put_ns) = (0u128, 0u128);
+    for _ in 0..reps {
+        barrier.wait();
+        let t = Instant::now();
+        for _ in 0..allocs {
+            ids.push(black_box(w.get(order).expect("allocation failed")));
+        }
+        get_ns += t.elapsed().as_nanos() / allocs as u128;
+        barrier.wait();
+        let t = Instant::now();
+        while let Some(id) = ids.pop() {
+            w.put(id, order);
+        }
+        put_ns += t.elapsed().as_nanos() / allocs as u128;
+    }
+    (get_ns / reps as u128, put_ns / reps as u128)
+}
+
+fn repeat_worker(
+    w: &mut dyn WorkerAlloc,
+    order: usize,
+    allocs: usize,
+    reps: usize,
+    barrier: &Barrier,
+) -> PerOp {
+    let warm: Vec<Id> = (0..allocs)
+        .map(|_| w.get(order).expect("allocation failed"))
+        .collect();
+    barrier.wait();
+    let t = Instant::now();
+    for _ in 0..reps {
+        for _ in 0..allocs {
+            let id = black_box(w.get(order).expect("allocation failed"));
+            w.put(id, order);
+        }
+    }
+    let per_op = t.elapsed().as_nanos() / (allocs * reps) as u128;
+    // Untimed: give the warm-up batch back so the next iteration starts clean.
+    for id in warm {
+        w.put(id, order);
+    }
+    (per_op, per_op)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rand_worker(
+    w: &mut dyn WorkerAlloc,
+    cpu: usize,
+    threads: usize,
+    order: usize,
+    allocs: usize,
+    reps: usize,
+    slots: &SharedSlots,
+    barrier: &Barrier,
+) -> PerOp {
+    let (mut get_ns, mut put_ns) = (0u128, 0u128);
+    for _ in 0..reps {
+        barrier.wait();
+        let t = Instant::now();
+        for offset in 0..allocs {
+            let id = black_box(w.get(order).expect("allocation failed"));
+            slots.set(cpu * allocs + offset, id);
+        }
+        get_ns += t.elapsed().as_nanos() / allocs as u128;
+        barrier.wait();
+        if cpu == 0 {
+            WyRand(42).shuffle(slots, allocs * threads);
+        }
+        barrier.wait();
+        let t = Instant::now();
+        for offset in 0..allocs {
+            w.put(slots.get(cpu * allocs + offset), order);
+        }
+        put_ns += t.elapsed().as_nanos() / allocs as u128;
+    }
+    (get_ns / reps as u128, put_ns / reps as u128)
+}
+
+fn run_scaling<'a>(
+    kind: Scaling,
+    make: &'a (dyn Fn(usize) -> Box<dyn WorkerAlloc + 'a> + Sync),
+    threads: usize,
+    max_threads: usize,
+    order: usize,
+    iteration: usize,
+) -> ResultRow {
+    grab().reset();
+    let allocs = SLOTS / max_threads / 2 / (1 << order);
+    assert!(allocs > 0);
+    let reps = 1usize << order;
+    let barrier = Barrier::new(threads);
+    let slots = SharedSlots::new(if matches!(kind, Scaling::Rand) {
+        allocs * threads
+    } else {
+        0
+    });
+    let per_thread: Vec<PerOp> = std::thread::scope(|scope| {
+        let joins: Vec<_> = (0..threads)
+            .map(|cpu| {
+                let (barrier, slots) = (&barrier, &slots);
+                scope.spawn(move || {
+                    pin(cpu);
+                    let mut w = make(cpu);
+                    match kind {
+                        Scaling::Bulk => bulk_worker(&mut *w, order, allocs, reps, barrier),
+                        Scaling::Repeat => repeat_worker(&mut *w, order, allocs, reps, barrier),
+                        Scaling::Rand => rand_worker(
+                            &mut *w, cpu, threads, order, allocs, reps, slots, barrier,
+                        ),
+                    }
+                })
+            })
+            .collect();
+        joins.into_iter().map(|j| j.join().unwrap()).collect()
+    });
+    let n = per_thread.len() as u128;
+    ResultRow {
+        phase: kind.name(),
+        threads,
+        order,
+        iteration,
+        alloc_ns: per_thread.iter().map(|p| p.0).sum::<u128>() / n,
+        free_ns: per_thread.iter().map(|p| p.1).sum::<u128>() / n,
+        successes: allocs,
+        failed: 0,
+        live_bytes: 0,
+    }
 }
 
 fn run_pressure<'a>(
@@ -948,11 +1187,13 @@ fn write_churn_row(
     writeln!(out, "{}", fields.join(",")).unwrap();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute<'a>(
     name: &str,
     workload: &str,
     make: &'a (dyn Fn(usize) -> Box<dyn WorkerAlloc + 'a> + Sync),
-    threads: usize,
+    threads: &[usize],
+    max_threads: usize,
     orders: &[usize],
     iterations: usize,
     out: &mut impl Write,
@@ -964,40 +1205,65 @@ fn execute<'a>(
     if matches!(workload, "fragmentation" | "needle") {
         ordered.sort_unstable_by(|a, b| b.cmp(a));
     }
-    for order in ordered {
-        for iteration in 0..iterations {
-            let r = match workload {
-                "claim_pressure" => run_pressure(name, make, threads, false, order, iteration),
-                "steal_pressure" => run_pressure(
-                    name,
-                    make,
-                    threads.max(2).min(CORES),
-                    true,
-                    order,
-                    iteration,
-                ),
-                "fragmentation" => run_fragment(make, threads, order, iteration),
-                "needle" => run_needle(make, order, iteration),
-                _ => usage(),
-            };
-            writeln!(
-                out,
-                "{name},{},{},{},{},{},{},{},{},{},{}",
-                r.phase,
-                r.threads,
-                r.order,
-                r.iteration,
-                CAPACITY / GIB,
-                r.alloc_ns,
-                r.free_ns,
-                r.successes,
-                r.failed,
-                r.live_bytes
-            )
-            .unwrap();
+    // Some workloads have a fixed thread count; the others run once per requested count.
+    let counts: Vec<usize> = match workload {
+        "steal_pressure" => vec![2],
+        "fragmentation" | "needle" => vec![1],
+        _ => threads.to_vec(),
+    };
+    for &x in &counts {
+        for &order in &ordered {
+            for iteration in 0..iterations {
+                let r = match workload {
+                    "bulk" => run_scaling(Scaling::Bulk, make, x, max_threads, order, iteration),
+                    "repeat" => {
+                        run_scaling(Scaling::Repeat, make, x, max_threads, order, iteration)
+                    }
+                    "rand" => run_scaling(Scaling::Rand, make, x, max_threads, order, iteration),
+                    "claim_pressure" => run_pressure(name, make, x, false, order, iteration),
+                    "steal_pressure" => run_pressure(name, make, 2, true, order, iteration),
+                    "fragmentation" => run_fragment(make, 1, order, iteration),
+                    "needle" => run_needle(make, order, iteration),
+                    _ => usage(),
+                };
+                writeln!(
+                    out,
+                    "{name},{},{},{},{},{},{},{},{},{},{}",
+                    r.phase,
+                    r.threads,
+                    r.order,
+                    r.iteration,
+                    CAPACITY / GIB,
+                    r.alloc_ns,
+                    r.free_ns,
+                    r.successes,
+                    r.failed,
+                    r.live_bytes
+                )
+                .unwrap();
+            }
         }
+        out.flush().unwrap();
     }
 }
+
+fn parse_list(value: &str) -> Vec<usize> {
+    value
+        .split(',')
+        .map(|part| part.parse().unwrap_or_else(|_| usage()))
+        .collect()
+}
+
+const WORKLOADS: [&str; 8] = [
+    "bulk",
+    "repeat",
+    "rand",
+    "claim_pressure",
+    "steal_pressure",
+    "fragmentation",
+    "needle",
+    "churn",
+];
 
 fn main() {
     let args: Vec<_> = std::env::args().collect();
@@ -1009,26 +1275,29 @@ fn main() {
     let option = |name: &str| opt(name).unwrap_or_else(|| usage());
     let outfile = option("--outfile");
     let workload = option("--workload");
+    if !WORKLOADS.contains(&workload.as_str()) {
+        usage();
+    }
     let iterations: usize = option("--iterations").parse().unwrap_or_else(|_| usage());
+    let threads = parse_list(&option("--threads"));
+    let max_threads: usize = opt("--max-threads")
+        .map(|x| x.parse().unwrap_or_else(|_| usage()))
+        .unwrap_or_else(|| *threads.iter().max().unwrap());
     assert!(iterations > 0);
-    let threads = std::env::var("THREADS")
-        .ok()
-        .and_then(|x| x.parse().ok())
-        .unwrap_or(4usize);
-    assert!(threads > 0 && threads <= CORES);
     assert!(
-        cpus() > 0 && cpus() <= CORES && threads <= cpus(),
-        "THREADS ({threads}) must not exceed CPUS ({})",
+        cpus() > 0 && cpus() <= CORES,
+        "CPUS ({}) must be between 1 and {CORES}",
+        cpus()
+    );
+    assert!(
+        threads.iter().all(|&t| t > 0 && t <= cpus()) && max_threads > 0,
+        "every --threads entry must be between 1 and CPUS ({})",
         cpus()
     );
     let mut out = BufWriter::new(File::create(outfile).expect("create CSV"));
 
     if workload == "churn" {
-        let lives: Vec<usize> = opt("--live")
-            .unwrap_or_else(|| "25,50,75".into())
-            .split(',')
-            .map(|x| x.parse().unwrap_or_else(|_| usage()))
-            .collect();
+        let lives: Vec<usize> = parse_list(&opt("--live").unwrap_or_else(|| "25,50,75".into()));
         assert!(lives.iter().all(|&l| (1..=95).contains(&l)));
         let profiles: Vec<&Profile> = opt("--profiles")
             .unwrap_or_else(|| "small,mixed,thp".into())
@@ -1041,47 +1310,51 @@ fn main() {
         writeln!(out, "{CHURN_HEADER}").unwrap();
         for profile in profiles {
             for &live in &lives {
-                for iteration in 0..iterations {
-                    // Interleave the allocators sample by sample so machine drift hits both.
-                    // LLFree gets a fresh instance per sample; GRAB is reset.
-                    {
-                        let ll = new_llfree();
+                for &threads in &threads {
+                    for iteration in 0..iterations {
+                        // Interleave the allocators sample by sample so machine drift hits both.
+                        // LLFree gets a fresh instance per sample; GRAB is reset.
+                        {
+                            let ll = new_llfree();
+                            let r = run_churn(
+                                &|cpu| Box::new(LlWorker(&ll.alloc, cpu)),
+                                threads,
+                                profile,
+                                live,
+                                factor,
+                                iteration,
+                            );
+                            write_churn_row(
+                                &mut out, "LLFree", profile, threads, live, iteration, &r,
+                            );
+                        }
                         let r = run_churn(
-                            &|cpu| Box::new(LlWorker(&ll.alloc, cpu)),
+                            &|cpu| Box::new(new_grab_worker(cpu)),
                             threads,
                             profile,
                             live,
                             factor,
                             iteration,
                         );
-                        write_churn_row(&mut out, "LLFree", profile, threads, live, iteration, &r);
+                        write_churn_row(&mut out, "GRAB", profile, threads, live, iteration, &r);
+                        out.flush().unwrap();
                     }
-                    let r = run_churn(
-                        &|cpu| Box::new(new_grab_worker(cpu)),
-                        threads,
-                        profile,
-                        live,
-                        factor,
-                        iteration,
-                    );
-                    write_churn_row(&mut out, "GRAB", profile, threads, live, iteration, &r);
-                    out.flush().unwrap();
                 }
             }
         }
         return;
     }
 
-    let orders: Vec<usize> = option("--orders")
-        .split(',')
-        .map(|order| order.parse().unwrap_or_else(|_| usage()))
-        .collect();
+    let orders = parse_list(&option("--orders"));
     assert!(
         !orders.is_empty()
             && orders
                 .iter()
                 .all(|&order| order <= MAX_ORDER && order != 7 && order != 8)
     );
+    if workload == "needle" {
+        assert!(orders.iter().all(|&o| o == 6 || o == 9), "needle supports orders 6 and 9");
+    }
     let ll = new_llfree();
     writeln!(
         out,
@@ -1092,7 +1365,8 @@ fn main() {
         "LLFree",
         &workload,
         &|cpu| Box::new(LlWorker(&ll.alloc, cpu)),
-        threads,
+        &threads,
+        max_threads,
         &orders,
         iterations,
         &mut out,
@@ -1101,7 +1375,8 @@ fn main() {
         "GRAB",
         &workload,
         &|cpu| Box::new(new_grab_worker(cpu)),
-        threads,
+        &threads,
+        max_threads,
         &orders,
         iterations,
         &mut out,
@@ -1110,11 +1385,11 @@ fn main() {
 
 fn usage() -> ! {
     eprintln!(
-        "Usage: joint-runner --workload <claim_pressure|steal_pressure|fragmentation|needle> \
-         --orders 0,1,...,9 --iterations N --outfile PATH\n\
-         \x20      joint-runner --workload churn --iterations N --outfile PATH \
+        "Usage: runner --workload <bulk|repeat|rand|claim_pressure|steal_pressure|fragmentation|needle> \
+         --threads N[,N...] --orders N[,N...] --iterations N --outfile PATH [--max-threads N]\n\
+         \x20      runner --workload churn --threads N[,N...] --iterations N --outfile PATH \
          [--live 25,50,75] [--profiles small,mixed,thp] [--churn 4]\n\
-         env: THREADS=N CPUS=N WORKERS=N (needle supports orders 6 and 9)"
+         env: CPUS=N WORKERS=N (needle supports orders 6 and 9)"
     );
     std::process::exit(2)
 }
