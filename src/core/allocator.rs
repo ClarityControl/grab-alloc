@@ -82,7 +82,7 @@ impl<'a> GrabAlloc<'a> {
 
     /// Free an allocation.
     /// 
-    /// # Safety
+    /// # Preconditions
     /// Note that this method DOES NOT guard against double frees or invalid
     /// allocation IDs. The responsibility of preventing double frees is deferred
     /// to the virtual memory manager, and this function assumes that the [`AllocationId`]
@@ -121,10 +121,6 @@ impl<'a> GrabAlloc<'a> {
         let mask = (SEARCH_MASK << order.as_num().min(7)) as usize;
         let total_regions = self.regions.len();
 
-        // Masks out all summary0 words in the summary1 block that belong to regions
-        // with index below start.
-        let s0_mask = !((1usize << ((start % 8) * 8)) - 1) & mask;
-
         // First traversal from start
         // First traversal indices. We start from the summary1 block containing start
         // and search till we have searched at least the reserved regions per core.
@@ -132,7 +128,7 @@ impl<'a> GrabAlloc<'a> {
         let s1_end = (start + self.config.reserved_regions_per_core).div_ceil(64).min(total_regions.div_ceil(64));
 
         if let Some(alloc_idx) = 
-            self.scan_summary1(order, mask, s0_mask, s1_start, s1_end) {
+            self.scan_summary1(order, mask, s1_start, s1_end) {
                 return Some(alloc_idx);
             }
         
@@ -144,13 +140,13 @@ impl<'a> GrabAlloc<'a> {
         let ant_end = (antipode + self.config.reserved_regions_per_core).div_ceil(64).min(total_regions.div_ceil(64));
         
         if let Some(alloc_idx) =
-            self.scan_summary1(order, mask, mask, ant_start, ant_end) {
+            self.scan_summary1(order, mask, ant_start, ant_end) {
                 return Some(alloc_idx);
             }
 
         // Final traversal, covering the entire memory region.
         if let Some(alloc_idx) =
-            self.scan_summary1(order, mask, mask, 0, total_regions.div_ceil(64)) {
+            self.scan_summary1(order, mask, 0, total_regions.div_ceil(64)) {
                 return Some(alloc_idx);
             }
 
@@ -162,7 +158,6 @@ impl<'a> GrabAlloc<'a> {
     fn scan_summary1(&self,
         order: Order,
         mask: usize,
-        mut s0_mask: usize,
         s1_start: usize,
         s1_end: usize) -> Option<AllocationId> {
         for (idx, s1_atomic) in self.summary
@@ -185,7 +180,7 @@ impl<'a> GrabAlloc<'a> {
 
                 // Get the summary0 block corresponding to this lane.
                 let s0_idx = s1_idx * 8 + lane;
-                let s0_block = self.summary.load_summary0(s0_idx, s0_mask);
+                let s0_block = self.summary.load_summary0(s0_idx, mask);
 
                 // Scan the summary0 block. If allocation was successful, return.
                 let alloc_idx = self.scan_summary0_block(order, s0_idx, s0_block);
@@ -222,7 +217,6 @@ impl<'a> GrabAlloc<'a> {
 
                 // Remove the lowest set one from s1_block.
                 s1_block &= s1_block - 1;
-                s0_mask = mask;
             }
         }
 
@@ -260,14 +254,18 @@ impl<'a> GrabAlloc<'a> {
 
             // If the allocation failed, update summary0
             let mask = !byte_lane_mask(region_lane) | place_lane_bits(ord.raw(), region_lane);
-            self.summary.summary0[s0_idx].0.fetch_and(mask, AcqRel);
+            let old_state = self.summary.summary0[s0_idx].0.fetch_and(mask, AcqRel);
+            
+            let mut old_order = 
+                ((byte_lane_mask(region_lane) & old_state) >> (region_lane * 8)) as u8;
+            old_order &= ord.raw();
 
             // If a free happened concurrently, we might end up leaving the state stale low.
             // Check the greatest free order of the region again.
             let check = self.regions[region_idx].greatest_free_order();
 
             // If it is higher, reconcile summary0 with the new order.
-            if check > ord {
+            if check > Order::from(old_order) {
                 let mask = place_lane_bits(check.raw(), region_lane);
                 self.summary.summary0[s0_idx].0.fetch_or(mask, AcqRel);
             }
@@ -336,10 +334,13 @@ pub struct Handle {
 impl Handle {
     /// Returns a new instantiated handle. This must only be called once per core, during
     /// initialization.
-    #[allow(clippy::new_without_default)]
     pub fn new(core_id: usize, allocator: &'static GrabAlloc<'static>) -> Self {
         let reserved_space = allocator.config.reserved_regions_per_core;
         let base_region = reserved_space * core_id;
+        
+        // Ensure the base region is valid, otherwise searches can panic!
+        debug_assert!(base_region < allocator.regions.len());
+
         Self { core_id, allocator, base_region, last_alloc: base_region }
     }
 
@@ -351,7 +352,7 @@ impl Handle {
         // Encode order and attempt to allocate.
         let order = Order::translate(order_raw);
         if let Some(alloc_idx) = self.allocator.alloc(order, self.base_region) {
-            self.last_alloc = alloc_idx.get_region_idx();
+            // self.last_alloc = alloc_idx.get_region_idx();
             return Some(alloc_idx);
         }
 

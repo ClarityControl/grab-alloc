@@ -31,7 +31,7 @@ pub struct Order(u8);
 /// 
 /// - Bits 0-8 identify the frame ID in a region from which the allocation starts.
 /// - Bits 9-16 identify the order of the allocation.
-/// - Bits greater than 16 identify the [region](crate::allocator::region::Region2Mb)
+/// - Bits greater than 16 identify the [region](crate::core::region::Region2Mb)
 ///   that the allocation originates from.
 /// 
 /// Note that all setters on `AllocationId` do not clear existing bits, as such,

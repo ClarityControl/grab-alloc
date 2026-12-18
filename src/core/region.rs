@@ -35,9 +35,12 @@ impl Region2Mb {
     /// The [`AllocationId`] is wrapped in an [`Option`], with [`None`] indicating
     /// failure due to unavailability of the desired order.
     /// 
-    /// A valid returned [`AllocationId`] indicates that the allocation was successful,
-    /// and the returned order can be ignored. Else, the returned order represents 
-    /// the actual maximum available order in this region.
+    /// A valid returned [`AllocationId`] indicates that the allocation was successful.
+    /// Else, the returned order represents an upper bound on the maximum available order
+    /// in this region.
+    /// 
+    /// Note that the returned contiguous allocation is not guaranteed to be aligned to a
+    /// specific order.
     #[inline(always)]
     pub fn alloc(&self, order: Order) -> (Option<AllocationId>, Order) {
         if order.as_num() > 6 {
@@ -58,7 +61,7 @@ impl Region2Mb {
                     // The region is not necessarily completely unavailable.
                     // However, the core allocator code always calculates the greatest free order
                     // anyways, so this should be fine for now.
-                    return (None, Order::from(0));
+                    return (None, Order::from(0x7F));
                 }
             }   
 
@@ -88,7 +91,7 @@ impl Region2Mb {
     /// 
     /// A valid returned [`AllocationId`] indicates that the allocation was successful,
     /// and the returned order can be ignored. Else, the returned order represents 
-    /// the actual maximum available order in this region.
+    /// the actual maximum available order in this node.
     #[inline(always)]
     fn alloc_in_256kb(&self, order: Order, node_idx: usize) -> (Option<AllocationId>, Order) {
         let mut prev_state = self.state[node_idx].load(Acquire);
@@ -175,10 +178,11 @@ impl Region2Mb {
 
     /// Free an allocation.
     /// 
-    /// Returns an [`Order`] representing the new maximum order
-    /// available in this region.
+    /// Returns an [`Order`] representing the new maximum order available in
+    /// this leaf. If the leaf is fully freed, it can return a higher order
+    /// representing the maximum available order in the region.
     /// 
-    /// # Safety
+    /// # Preconditions
     /// Note that this method DOES NOT guard against double frees or invalid
     /// allocation IDs. The responsibility of preventing double frees is deferred
     /// to the virtual memory manager, and this function assumes that the [`AllocationId`]
