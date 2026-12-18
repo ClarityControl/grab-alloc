@@ -32,23 +32,39 @@
 //! 3. Everything is freed. Every frame bit must be set again (no leaked bits from a rollback)
 //!    and every summary byte must be 0xFF.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 use grab_alloc::{
-    GrabAlloc, GrabConfig, GrabMetadata, Handle, PaddedAtomicU64,
-    Region2Mb,
-    AllocationId,
+    AllocationId, GrabAlloc, GrabConfig, GrabMetadata, Handle, PaddedAtomicU64, Region2Mb,
 };
 
 const FRAMES: usize = 512;
 const LEAF: usize = 64;
 type Mix = [(usize, u32); 8];
 /// (order, weight). Small blocks dominate, like most real workloads.
-const MIX_SMALL: Mix = [(0, 40), (1, 15), (2, 10), (3, 8), (4, 6), (5, 6), (6, 10), (9, 5)];
+const MIX_SMALL: Mix = [
+    (0, 40),
+    (1, 15),
+    (2, 10),
+    (3, 8),
+    (4, 6),
+    (5, 6),
+    (6, 10),
+    (9, 5),
+];
 /// Mostly order 6 and 9. This covers the repair path where a concurrent free produces exactly
 /// the requested order; the small mix almost never reaches it.
-const MIX_LARGE: Mix = [(0, 20), (1, 5), (2, 5), (3, 5), (4, 5), (5, 10), (6, 40), (9, 10)];
+const MIX_LARGE: Mix = [
+    (0, 20),
+    (1, 5),
+    (2, 5),
+    (3, 5),
+    (4, 5),
+    (5, 10),
+    (6, 40),
+    (9, 10),
+];
 
 fn env(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -108,8 +124,14 @@ fn leak<T>(v: Vec<T>) -> &'static [T] {
 
 impl Fixture {
     fn new(regions: usize, cpus: usize) -> Self {
-        assert!(regions.is_multiple_of(64), "regions must be a multiple of 64");
-        assert!(regions.is_multiple_of(cpus), "regions must divide evenly across cpus");
+        assert!(
+            regions.is_multiple_of(64),
+            "regions must be a multiple of 64"
+        );
+        assert!(
+            regions.is_multiple_of(cpus),
+            "regions must divide evenly across cpus"
+        );
         let r = leak((0..regions).map(|_| Region2Mb::new()).collect());
         let s0 = leak(
             (0..regions / 8)
@@ -138,7 +160,9 @@ impl Fixture {
             regions: r,
             s0,
             s1,
-            owned: (0..regions * FRAMES).map(|_| AtomicBool::new(false)).collect(),
+            owned: (0..regions * FRAMES)
+                .map(|_| AtomicBool::new(false))
+                .collect(),
         }
     }
 

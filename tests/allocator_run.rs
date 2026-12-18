@@ -1,6 +1,4 @@
-use grab_alloc::core::{
-    types::{AllocationId},
-};
+use grab_alloc::core::types::AllocationId;
 
 mod allocator_setup;
 use allocator_setup::TestAllocator;
@@ -18,7 +16,9 @@ fn range(idx: AllocationId) -> (usize, usize) {
     let frame_idx = idx.get_frame_id();
     let pages = 1usize << idx.get_order().as_num();
 
-    if idx.get_order().raw() == 0 { panic!("Order completely 0, frame_idx: {frame_idx}, region {region_idx}"); }
+    if idx.get_order().raw() == 0 {
+        panic!("Order completely 0, frame_idx: {frame_idx}, region {region_idx}");
+    }
 
     let start = region_idx * 512 + frame_idx;
     (start, start + pages)
@@ -28,7 +28,12 @@ fn range(idx: AllocationId) -> (usize, usize) {
 fn random_model() {
     let mut rng = 0x2545_F491_4F6C_DD1Du64;
     const NUM_FRAMES: usize = TOTAL_REGIONS * 512;
-    let mut next = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
+    let mut next = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
     let mut allocator = TestAllocator::new(MEM_SIZE_BYTES, CPU_COUNT);
 
     for _ in 0..3000 {
@@ -40,22 +45,22 @@ fn random_model() {
         for _ in 0..400 {
             if !live.is_empty() && next() % 100 < 45 {
                 let idx = live.swap_remove(next() as usize % live.len());
-                a.free(idx);             
+                a.free(idx);
                 let (start, end) = range(idx);
                 free[start..end].fill(true);
             } else {
                 let order = [0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 9][next() as usize % 11];
 
                 let can = (0..(NUM_FRAMES >> order))
-                    .any(|p| {
-                        free[p << order..(p + 1) << order]
-                            .iter()
-                            .all(|&f| f)
-                    });
+                    .any(|p| free[p << order..(p + 1) << order].iter().all(|&f| f));
 
                 let x = a.alloc(order);
                 match x {
-                    None => assert!(!can, "false OOM at order {order}, allocations {}", live.len()),
+                    None => assert!(
+                        !can,
+                        "false OOM at order {order}, allocations {}",
+                        live.len()
+                    ),
                     Some(idx) => {
                         let (start, end) = range(idx);
                         assert!(
@@ -85,7 +90,12 @@ fn allocate_full_memory() {
 
         for i in 0..count {
             let idx = handle.alloc(order);
-            assert!(idx.is_some(), "Failed allocation no. {} at order {}", i+1, order);            
+            assert!(
+                idx.is_some(),
+                "Failed allocation no. {} at order {}",
+                i + 1,
+                order
+            );
         }
     }
 }

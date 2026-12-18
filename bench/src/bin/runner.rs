@@ -44,9 +44,7 @@ use std::{
 };
 
 use grab_alloc::{
-    GrabAlloc, GrabConfig, GrabMetadata, PaddedAtomicU64, Handle,
-    Region2Mb,
-    AllocationId,
+    AllocationId, GrabAlloc, GrabConfig, GrabMetadata, Handle, PaddedAtomicU64, Region2Mb,
 };
 
 use llfree::{Alloc, Classing, FrameId, Init, LLFree, MetaData, Request};
@@ -449,9 +447,9 @@ fn run_scaling<'a>(
                     match kind {
                         Scaling::Bulk => bulk_worker(&mut *w, order, allocs, reps, barrier),
                         Scaling::Repeat => repeat_worker(&mut *w, order, allocs, reps, barrier),
-                        Scaling::Rand => rand_worker(
-                            &mut *w, cpu, threads, order, allocs, reps, slots, barrier,
-                        ),
+                        Scaling::Rand => {
+                            rand_worker(&mut *w, cpu, threads, order, allocs, reps, slots, barrier)
+                        }
                     }
                 })
             })
@@ -812,7 +810,16 @@ const PROFILES: [Profile; 3] = [
     },
     Profile {
         name: "thp",
-        mix: &[(0, 48), (1, 15), (2, 10), (3, 8), (4, 6), (5, 5), (6, 5), (9, 3)],
+        mix: &[
+            (0, 48),
+            (1, 15),
+            (2, 10),
+            (3, 8),
+            (4, 6),
+            (5, 5),
+            (6, 5),
+            (9, 3),
+        ],
     },
 ];
 
@@ -1048,7 +1055,12 @@ fn probe(w: &mut dyn WorkerAlloc, used: &[bool], order: usize) -> (usize, u128, 
     for id in got {
         w.put(id, order);
     }
-    (ok, ok_ns / ok.max(1) as u128, fail_ns / fails.max(1) as u128, late)
+    (
+        ok,
+        ok_ns / ok.max(1) as u128,
+        fail_ns / fails.max(1) as u128,
+        late,
+    )
 }
 
 struct ChurnRow {
@@ -1267,11 +1279,7 @@ const WORKLOADS: [&str; 8] = [
 
 fn main() {
     let args: Vec<_> = std::env::args().collect();
-    let opt = |name: &str| {
-        args.windows(2)
-            .find(|x| x[0] == name)
-            .map(|x| x[1].clone())
-    };
+    let opt = |name: &str| args.windows(2).find(|x| x[0] == name).map(|x| x[1].clone());
     let option = |name: &str| opt(name).unwrap_or_else(|| usage());
     let outfile = option("--outfile");
     let workload = option("--workload");
@@ -1302,7 +1310,12 @@ fn main() {
         let profiles: Vec<&Profile> = opt("--profiles")
             .unwrap_or_else(|| "small,mixed,thp".into())
             .split(',')
-            .map(|n| PROFILES.iter().find(|p| p.name == n).unwrap_or_else(|| usage()))
+            .map(|n| {
+                PROFILES
+                    .iter()
+                    .find(|p| p.name == n)
+                    .unwrap_or_else(|| usage())
+            })
             .collect();
         let factor: usize = opt("--churn")
             .map(|x| x.parse().unwrap_or_else(|_| usage()))
@@ -1353,7 +1366,10 @@ fn main() {
                 .all(|&order| order <= MAX_ORDER && order != 7 && order != 8)
     );
     if workload == "needle" {
-        assert!(orders.iter().all(|&o| o == 6 || o == 9), "needle supports orders 6 and 9");
+        assert!(
+            orders.iter().all(|&o| o == 6 || o == 9),
+            "needle supports orders 6 and 9"
+        );
     }
     let ll = new_llfree();
     writeln!(

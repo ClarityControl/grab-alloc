@@ -9,19 +9,8 @@ pub mod core {
     pub mod types;
 }
 
-pub use crate::core::allocator::{
-    GrabAlloc,
-    GrabConfig,
-    GrabMetadata,
-    Handle,
-    PaddedAtomicU64,
-};
+pub use crate::core::allocator::{GrabAlloc, GrabConfig, GrabMetadata, Handle, PaddedAtomicU64};
 
-pub use crate::core::region::{
-    Region2Mb,
-};
+pub use crate::core::region::Region2Mb;
 
-pub use crate::core::types::{
-    Order,
-    AllocationId
-};
+pub use crate::core::types::{AllocationId, Order};

@@ -1,16 +1,16 @@
 //! region.rs
-//! 
+//!
 //! Defines and implements [`Region2Mb`].
 
 use core::sync::atomic::{
     AtomicU64,
-    Ordering::{AcqRel, Acquire, Relaxed, Release}
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
 use crate::core::types::{AllocationId, Order};
 
 /// A representation of a 2MiB region.
-/// 
+///
 /// `Region2Mb` represents a 2MiB region broken down into individual 4KiB pages.
 /// The state is represented via 8 nodes, each represented using [`AtomicU64`].
 /// Each frame of a node represents an individual 4KiB page. `1` indicates availability,
@@ -24,21 +24,23 @@ impl Region2Mb {
     /// Creates a new region, with all frames available.
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Self {
-        Self { state: [const { AtomicU64::new(u64::MAX) }; 8] }
+        Self {
+            state: [const { AtomicU64::new(u64::MAX) }; 8],
+        }
     }
 
     /// Attempt to allocate a region of order `order`. Supported orders
     /// include 0-6 and 9; orders 7 and 8 do not have an independent path
     /// and are always treated as an order 9 allocation.
-    /// 
+    ///
     /// Returns an [`AllocationId`] if successful, along with an [`Order`].
     /// The [`AllocationId`] is wrapped in an [`Option`], with [`None`] indicating
     /// failure due to unavailability of the desired order.
-    /// 
+    ///
     /// A valid returned [`AllocationId`] indicates that the allocation was successful.
     /// Else, the returned order represents an upper bound on the maximum available order
     /// in this region.
-    /// 
+    ///
     /// Note that the returned contiguous allocation is not guaranteed to be aligned for
     /// orders 1-5. Orders 6 and 9 are always aligned.
     #[inline(always)]
@@ -46,7 +48,9 @@ impl Region2Mb {
         if order.as_num() > 6 {
             // Ensure that all nodes really are free.
             for node in self.state.iter() {
-                if node.load(Acquire) != u64::MAX { return (None, Order::from(0x7F)); }
+                if node.load(Acquire) != u64::MAX {
+                    return (None, Order::from(0x7F));
+                }
             }
 
             // If nodes are all free, attempt to allocate the entire region, one node at a time.
@@ -63,19 +67,21 @@ impl Region2Mb {
                     // anyways, so this should be fine for now.
                     return (None, Order::from(0x7F));
                 }
-            }   
+            }
 
             // If allocation was successful, return the allocation id.
             let mut alloc_id = AllocationId::new();
             alloc_id.set_order(Order::from(0xFF));
-            (Some(alloc_id), Order::from(0))     
+            (Some(alloc_id), Order::from(0))
         } else {
             // Track the maximum available order across all nodes if allocation fails.
             let mut order_new = Order::from(0);
 
             for node_idx in 0..8 {
                 let (alloc_idx, node_order) = self.alloc_in_256kb(order, node_idx);
-                if alloc_idx.is_some() { return (alloc_idx, Order::from(0)); }
+                if alloc_idx.is_some() {
+                    return (alloc_idx, Order::from(0));
+                }
                 order_new |= node_order;
             }
 
@@ -84,13 +90,13 @@ impl Region2Mb {
     }
 
     /// Allocate within a node.
-    /// 
+    ///
     /// Returns an [`AllocationId`] if successful, along with an [`Order`].
     /// The [`AllocationId`] is wrapped in an [`Option`], with [`None`] indicating
     /// failure due to unavailability of the desired order.
-    /// 
+    ///
     /// A valid returned [`AllocationId`] indicates that the allocation was successful,
-    /// and the returned order can be ignored. Else, the returned order represents 
+    /// and the returned order can be ignored. Else, the returned order represents
     /// the actual maximum available order in this node.
     #[inline(always)]
     fn alloc_in_256kb(&self, order: Order, node_idx: usize) -> (Option<AllocationId>, Order) {
@@ -103,15 +109,12 @@ impl Region2Mb {
             if prev_state == u64::MAX {
                 // Attempt to do a single compare_exchange. Failure indicates
                 // that another core allocated here before us.
-                if let Err(prev) = self.state[node_idx].compare_exchange(
-                    u64::MAX,
-                    0,
-                    AcqRel,
-                    Relaxed
-                ) {
+                if let Err(prev) =
+                    self.state[node_idx].compare_exchange(u64::MAX, 0, AcqRel, Relaxed)
+                {
                     return (None, self.node_order(prev));
                 }
-                
+
                 // On success, return the allocation id.
                 let mut id = AllocationId::new();
                 id.set_frame_id(node_idx * 64);
@@ -129,7 +132,9 @@ impl Region2Mb {
         // available in this node.
         loop {
             // If the previous state was completely allocated, no allocations are possible.
-            if prev_state == 0 { return (None, Order::from(0)); }
+            if prev_state == 0 {
+                return (None, Order::from(0));
+            }
 
             let mut shift = 1usize;
             let mut res = prev_state;
@@ -143,7 +148,9 @@ impl Region2Mb {
                 // If the folded state at this order is 0, all orders above and
                 // including this are guaranteed to be unavailable.
                 // Return the maximum order.
-                if res == 0 { return (None, Order::from(shift as u8 - 1)); }
+                if res == 0 {
+                    return (None, Order::from(shift as u8 - 1));
+                }
             }
 
             // The starting index of the first available region.
@@ -158,11 +165,13 @@ impl Region2Mb {
             // If the state of the node ANDed with the mask is equal to the mask,
             // it indicates that no other concurrent allocations modified our
             // desired bits. Our allocation is valid.
-            if prev_state & mask == mask { break; }
+            if prev_state & mask == mask {
+                break;
+            }
 
             // Otherwise, we must roll back our changes.
             // prev_state & mask exposes only those bits that were modified by our
-            // allocation and not any other, we reset those bits. 
+            // allocation and not any other, we reset those bits.
             self.state[node_idx].fetch_or(prev_state & mask, AcqRel);
         }
 
@@ -177,11 +186,11 @@ impl Region2Mb {
     }
 
     /// Free an allocation.
-    /// 
+    ///
     /// Returns an [`Order`] representing the new maximum order available in
     /// this node. If the node is fully freed, it can return a higher order
     /// representing the maximum available order in the region.
-    /// 
+    ///
     /// # Preconditions
     /// Note that this method DOES NOT guard against double frees or invalid
     /// allocation IDs. The responsibility of preventing double frees is deferred
@@ -248,15 +257,19 @@ impl Region2Mb {
 
     /// Helper to calculate the maximum available order in a node.
     #[inline(always)]
-    fn node_order(&self, mut state: u64) -> Order{
-        if state == 0 { return Order::from(0); }
+    fn node_order(&self, mut state: u64) -> Order {
+        if state == 0 {
+            return Order::from(0);
+        }
         let mut shift = 1u64;
 
         for _ in 1..=6 {
             state &= state >> shift;
             shift <<= 1;
 
-            if state == 0 { return Order::from(shift as u8 - 1); }
+            if state == 0 {
+                return Order::from(shift as u8 - 1);
+            }
         }
 
         Order::from(0x7F)
@@ -274,12 +287,16 @@ impl Region2Mb {
         for node_idx in 0..8 {
             let state = self.state[node_idx].load(Acquire);
             let node_order = self.node_order(state);
-            if node_order.raw() == 0x7F { full_node_count += 1; }
+            if node_order.raw() == 0x7F {
+                full_node_count += 1;
+            }
             new_order |= node_order;
         }
 
         // If all nodes are completely empty, that means order 9 is available.
-        if full_node_count == 8 { new_order = Order::from(0xFF); }
+        if full_node_count == 8 {
+            new_order = Order::from(0xFF);
+        }
         new_order
     }
 

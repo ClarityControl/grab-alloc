@@ -1,10 +1,7 @@
 //! tests/unit_invariants.rs
 //! Layer 1: Deterministic unit & boundary tests for Order, AllocationId and Region2Mb.
 
-use grab_alloc::{
-    Region2Mb,
-    AllocationId, Order,
-};
+use grab_alloc::{AllocationId, Order, Region2Mb};
 
 #[test]
 fn order_translation_and_encoding_roundtrip() {
