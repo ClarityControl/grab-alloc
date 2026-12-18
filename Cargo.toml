@@ -4,10 +4,12 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "A fast, no_std page allocator for x86_64"
+repository = "https://github.com/ClarityControl/grab-alloc"
 include = [
     "Cargo.toml",
     "README.md",
     "LICENSE*",
+    "NOTICE",
     "src/lib.rs",
     "src/core/**",
     "tests/**",
